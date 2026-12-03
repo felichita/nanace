@@ -39,6 +39,44 @@
       <tbody id="list"></tbody>
     </table>
   </section>
+
+  <section id="service" hidden>
+    <h2>Service accounts</h2>
+    <p>Accounts that agents and automation act as. Nobody signs in as one: a workspace admin creates it here and issues its tokens. Give it a team role by inviting its address to a team.</p>
+    <label>Workspace <select id="svc-org"></select></label>
+    <form id="svc-create">
+      <label>Name <input name="name" required minlength="2" maxlength="63" pattern="[a-z0-9]([a-z0-9-]*[a-z0-9])?" placeholder="review-bot"></label>
+      <label>Display name <input name="display_name" maxlength="100"></label>
+      <button type="submit">Create service account</button>
+    </form>
+    <table>
+      <thead><tr><th>Address</th><th>Display name</th><th>Active tokens</th><th></th></tr></thead>
+      <tbody id="svc-list"></tbody>
+    </table>
+    <div id="svc-detail" hidden>
+      <h3 id="svc-title"></h3>
+      <form id="svc-token">
+        <label>Name <input name="name" required maxlength="100" value="agent"></label>
+        <label>Scope
+          <select name="scope">
+            <option value="read">read</option>
+            <option value="write" selected>write</option>
+            <option value="p2p">p2p (the P2P daemon only)</option>
+          </select>
+        </label>
+        <label>Expires in days <input name="days" type="number" min="1" max="365" value="365"></label>
+        <button type="submit">Create token</button>
+      </form>
+      <div id="svc-created" hidden>
+        <p><strong>Copy this token now. It will not be shown again.</strong></p>
+        <pre id="svc-token-value"></pre>
+      </div>
+      <table>
+        <thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
+        <tbody id="svc-tokens"></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 <script src="/auth/complete.js"></script>
 </body>

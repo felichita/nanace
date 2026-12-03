@@ -322,7 +322,9 @@ The desktop app adds two parameters to the login request:
 - Session token in the URL is avoided: only the one-time code is, and the
   landing page strips it and sends `Referrer-Policy: no-referrer`.
 - Browsers land on a built-in page (`/auth/complete`) by default. It lets
-  you sign in and manage access tokens.
+  you sign in and manage access tokens and, for workspace admins, service
+  accounts and their tokens. The desktop app cannot do the latter: it keeps
+  an access token, not a session.
 
 **Personal access tokens** (`nnc_pat_…`):
 
