@@ -38,6 +38,8 @@ async fn create_org(
     user: WriteUser,
     body: web::Json<CreateOrgRequest>,
 ) -> ApiResult<HttpResponse> {
+    // A service account acts only inside the organization that owns it.
+    access::require_person(&state.pool, user.user_id).await?;
     validate::slug("slug", &body.slug)?;
     let name = validate::display_name("name", &body.name)?;
     let org_id = Uuid::new_v4();
@@ -89,6 +91,8 @@ struct OrgMemberRow {
     email: String,
     display_name: Option<String>,
     role: String,
+    /// A service account: agents act as it, nobody signs in as it.
+    service: bool,
     /// Names of the teams the member belongs to.
     teams: Vec<String>,
 }
@@ -102,14 +106,14 @@ async fn list_org_members(
     let org_id = path.into_inner();
     access::require_org_admin(&state.pool, org_id, user.user_id).await?;
     let members: Vec<OrgMemberRow> = sqlx::query_as(
-        "SELECT u.id AS user_id, u.email, u.display_name, om.role, \
+        "SELECT u.id AS user_id, u.email, u.display_name, om.role, u.service_org_id IS NOT NULL AS service, \
                 COALESCE(array_agg(t.name ORDER BY t.name) FILTER (WHERE t.id IS NOT NULL), '{}') AS teams \
          FROM org_members om \
          JOIN users u ON u.id = om.user_id \
          LEFT JOIN team_members tm ON tm.org_id = om.org_id AND tm.user_id = om.user_id \
          LEFT JOIN teams t ON t.id = tm.team_id \
          WHERE om.org_id = $1 \
-         GROUP BY u.id, u.email, u.display_name, om.role \
+         GROUP BY u.id, u.email, u.display_name, om.role, u.service_org_id \
          ORDER BY u.email",
     )
     .bind(org_id)
@@ -156,6 +160,13 @@ async fn set_org_role(
     }
     if current == "admin" && admins.len() <= 1 {
         return Err(ApiError::Conflict("cannot demote the last workspace admin".to_owned()));
+    }
+    // An admin manages members and teams; a credential that agents hold
+    // must not.
+    if role == OrgRole::Admin && access::is_service_account(&mut *tx, member_id).await? {
+        return Err(ApiError::BadRequest(
+            "a service account cannot be a workspace admin".to_owned(),
+        ));
     }
     sqlx::query("UPDATE org_members SET role = $3 WHERE org_id = $1 AND user_id = $2")
         .bind(org_id)
@@ -207,6 +218,11 @@ async fn remove_org_member(
     let role = role.ok_or(ApiError::NotFound)?;
     if role == "admin" && admins.len() <= 1 {
         return Err(ApiError::Conflict("cannot remove the last workspace admin".to_owned()));
+    }
+    // Outside its organization a service account is nothing but live
+    // tokens: it is deleted, not removed.
+    if access::is_service_account(&mut *tx, member_id).await? {
+        return Err(ApiError::Conflict("delete the service account instead".to_owned()));
     }
     let teams: i64 = sqlx::query_scalar("SELECT count(*) FROM team_members WHERE org_id = $1 AND user_id = $2")
         .bind(org_id)
@@ -301,7 +317,7 @@ async fn delete_org(
     if body.confirm.trim() != slug {
         return Err(ApiError::BadRequest("confirm must be the workspace slug".to_owned()));
     }
-    account::delete_org(&mut tx, org_id).await?;
+    let service_accounts = account::delete_org(&mut tx, org_id).await?;
     // Kept with no org so the deletion itself stays on record.
     audit::record(
         &mut *tx,
@@ -315,6 +331,7 @@ async fn delete_org(
         },
     )
     .await?;
+    account::delete_peers(&mut tx, &service_accounts).await?;
     tx.commit().await?;
     if let Err(err) = state.vectors.delete_collection(org_id).await {
         tracing::warn!(

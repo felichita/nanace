@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::access;
+use crate::api::service_accounts;
 use crate::audit::{self, AuditEvent};
 use crate::auth::{AuthUser, WriteUser};
 use crate::error::{ApiError, ApiResult};
@@ -117,6 +118,8 @@ struct MemberRow {
     display_name: Option<String>,
     role: String,
     source: String,
+    /// A service account: agents act as it, nobody signs in as it.
+    service: bool,
 }
 
 async fn list_members(
@@ -130,7 +133,8 @@ async fn list_members(
         _ => return Err(ApiError::Forbidden),
     }
     let members: Vec<MemberRow> = sqlx::query_as(
-        "SELECT u.id AS user_id, u.email, u.display_name, m.role, m.source \
+        "SELECT u.id AS user_id, u.email, u.display_name, m.role, m.source, \
+                u.service_org_id IS NOT NULL AS service \
          FROM team_members m JOIN users u ON u.id = m.user_id \
          WHERE m.team_id = $1 ORDER BY u.email",
     )
@@ -160,6 +164,24 @@ async fn put_member(
     let email = validate::email(&body.email)?;
 
     let mut tx = state.pool.begin().await?;
+    // A service account joins teams of its own organization only, and an
+    // address in their namespace never becomes an invited person.
+    let existing: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT service_org_id FROM users WHERE email = $1 FOR UPDATE")
+            .bind(&email)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let service_org = existing.flatten();
+    if service_org.is_some() || service_accounts::is_service_email(&email) {
+        if service_org != Some(org_id) {
+            return Err(ApiError::NotFound);
+        }
+        if body.role.can_manage_members() {
+            return Err(ApiError::BadRequest(
+                "a service account cannot be a team admin".to_owned(),
+            ));
+        }
+    }
     let member_id: Uuid = sqlx::query_scalar(
         "INSERT INTO users (id, email) VALUES ($1, $2) \
          ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email RETURNING id",

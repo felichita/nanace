@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::api::service_accounts;
 use crate::audit::{self, AuditEvent};
 use crate::auth::AnyScopeUser;
 use crate::error::{ApiError, ApiResult};
@@ -45,18 +46,24 @@ async fn dev_login(state: web::Data<AppState>, body: web::Json<DevLoginRequest>)
         .map(|n| validate::display_name("display_name", n))
         .transpose()?;
 
+    // Nobody signs in as a service account, not even here.
+    if service_accounts::is_service_email(&email) {
+        return Err(ApiError::Forbidden);
+    }
     let mut tx = state.pool.begin().await?;
-    let user_id: Uuid = sqlx::query_scalar(
+    let user_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO users (id, email, display_name, last_login_at) VALUES ($1, $2, $3, now()) \
          ON CONFLICT (email) DO UPDATE \
          SET last_login_at = now(), display_name = COALESCE(EXCLUDED.display_name, users.display_name) \
+         WHERE users.service_org_id IS NULL \
          RETURNING id",
     )
     .bind(Uuid::new_v4())
     .bind(&email)
     .bind(display_name)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let user_id = user_id.ok_or(ApiError::Forbidden)?;
     audit::record(
         &mut *tx,
         AuditEvent {

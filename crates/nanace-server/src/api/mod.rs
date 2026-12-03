@@ -9,6 +9,7 @@ mod internal;
 mod orgs;
 pub(crate) mod p2p;
 mod search;
+mod service_accounts;
 mod teams;
 mod tokens;
 mod trash;
@@ -38,6 +39,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                 .configure(google::configure)
                 .configure(tokens::configure)
                 .configure(orgs::configure)
+                .configure(service_accounts::configure)
                 .configure(teams::configure)
                 .configure(contexts::configure)
                 .configure(trash::configure)

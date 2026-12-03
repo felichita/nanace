@@ -2551,3 +2551,463 @@ async fn agent_role_creates_pages_and_edits_only_its_own() {
         .await;
     assert!(link.is_err(), "RLS must reject links on another user's page");
 }
+
+#[actix_web::test]
+#[ignore = "requires PostgreSQL and Qdrant (docker compose up -d --wait)"]
+async fn service_accounts_are_run_by_org_admins_and_never_sign_in() {
+    let state = state(true).await;
+    let pool = state.pool.clone();
+    let c = Client {
+        app: test::init_service(App::new().app_data(state).configure(api::configure)).await,
+    };
+    let bob_email = email("bob");
+    let alice = c.login(&email("alice")).await;
+    let bob = c.login(&bob_email).await;
+    let mallory = c.login(&email("mallory")).await;
+    let slug = unique("svc");
+    let org = c
+        .ok(
+            "POST",
+            "/api/v1/orgs",
+            &alice,
+            Some(json!({ "slug": slug, "name": "Service" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let org_id: Uuid = org["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/v1/orgs/{org_id}");
+    let team = c
+        .ok(
+            "POST",
+            &format!("{base}/teams"),
+            &alice,
+            Some(json!({ "slug": "review", "name": "Review" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let team_id = team["id"].as_str().unwrap().to_owned();
+    let members = format!("{base}/teams/{team_id}/members");
+    c.ok(
+        "PUT",
+        &members,
+        &alice,
+        Some(json!({ "email": bob_email, "role": "admin" })),
+        StatusCode::OK,
+    )
+    .await;
+    let accounts = format!("{base}/service-accounts");
+    let new_account = json!({ "name": "review-bot", "display_name": "Review bot" });
+
+    // Only an org admin, and only in an interactive session.
+    for (token, expected) in [(&bob, StatusCode::FORBIDDEN), (&mallory, StatusCode::NOT_FOUND)] {
+        c.ok("POST", &accounts, token, Some(new_account.clone()), expected)
+            .await;
+        c.ok("GET", &accounts, token, None, expected).await;
+    }
+    let admin_pat = c
+        .ok(
+            "POST",
+            "/api/v1/me/tokens",
+            &alice,
+            Some(json!({ "name": "cli", "scope": "write" })),
+            StatusCode::CREATED,
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(
+        "POST",
+        &accounts,
+        &admin_pat,
+        Some(new_account.clone()),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    for bad in [
+        json!({ "name": "Review Bot" }),
+        json!({ "name": "x" }),
+        json!({ "name": "a", "admin": true }),
+    ] {
+        c.ok("POST", &accounts, &alice, Some(bad), StatusCode::BAD_REQUEST)
+            .await;
+    }
+
+    let account = c
+        .ok(
+            "POST",
+            &accounts,
+            &alice,
+            Some(new_account.clone()),
+            StatusCode::CREATED,
+        )
+        .await;
+    let bot_email = format!("review-bot@{slug}.service.invalid");
+    assert_eq!(account["email"], bot_email);
+    let bot_id: Uuid = account["user_id"].as_str().unwrap().parse().unwrap();
+    c.ok("POST", &accounts, &alice, Some(new_account), StatusCode::CONFLICT)
+        .await;
+    let listed = c.ok("GET", &accounts, &alice, None, StatusCode::OK).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["active_tokens"], 0);
+
+    // Nobody signs in as the account, and the address cannot be squatted.
+    for address in [bot_email.clone(), format!("other@{slug}.service.invalid")] {
+        let (status, _) = c
+            .call(
+                "POST",
+                "/api/v1/auth/dev-login",
+                None,
+                Some(json!({ "email": address })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{address}");
+    }
+
+    // Tokens: issued by the admin in a session, for this org's accounts only.
+    let tokens = format!("{accounts}/{bot_id}/tokens");
+    let new_token = json!({ "name": "write", "scope": "write", "expires_in_days": 365 });
+    c.ok("POST", &tokens, &bob, Some(new_token.clone()), StatusCode::FORBIDDEN)
+        .await;
+    c.ok(
+        "POST",
+        &tokens,
+        &admin_pat,
+        Some(new_token.clone()),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let alice_id = c.ok("GET", "/api/v1/me", &alice, None, StatusCode::OK).await["user_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A person is not a service account: no token of theirs is ever minted here.
+    c.ok(
+        "POST",
+        &format!("{accounts}/{alice_id}/tokens"),
+        &alice,
+        Some(new_token.clone()),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let issued = c
+        .ok("POST", &tokens, &alice, Some(new_token.clone()), StatusCode::CREATED)
+        .await;
+    let bot = issued["token"].as_str().unwrap().to_owned();
+    let token_id = issued["id"].as_str().unwrap().to_owned();
+    assert!(bot.starts_with("nnc_pat_"));
+    let me = c.ok("GET", "/api/v1/me", &bot, None, StatusCode::OK).await;
+    assert_eq!(me["user_id"], bot_id.to_string());
+    assert_eq!(me["email"], bot_email);
+    let listed = c.ok("GET", &tokens, &alice, None, StatusCode::OK).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(listed[0].get("token").is_none(), "the secret is shown once");
+
+    // What the account itself cannot do, whatever its token's scope.
+    c.ok(
+        "POST",
+        "/api/v1/orgs",
+        &bot,
+        Some(json!({ "slug": unique("own"), "name": "Own" })),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    c.ok(
+        "POST",
+        "/api/v1/me/tokens",
+        &bot,
+        Some(json!({ "name": "more", "scope": "write" })),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    c.ok("POST", &tokens, &bot, Some(new_token.clone()), StatusCode::FORBIDDEN)
+        .await;
+    c.ok("DELETE", "/api/v1/me", &bot, None, StatusCode::FORBIDDEN).await;
+
+    // A team member like any other, but never an admin of anything.
+    let pages = format!("{base}/teams/{team_id}/contexts");
+    let page = json!({ "title": "Job: 1", "content": "state" });
+    c.ok("POST", &pages, &bot, Some(page.clone()), StatusCode::FORBIDDEN)
+        .await;
+    c.ok(
+        "PUT",
+        &members,
+        &bob,
+        Some(json!({ "email": bot_email, "role": "admin" })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let member = c
+        .ok(
+            "PUT",
+            &members,
+            &bob,
+            Some(json!({ "email": bot_email, "role": "agent" })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(member["user_id"], bot_id.to_string());
+    c.ok("POST", &pages, &bot, Some(page), StatusCode::CREATED).await;
+    let team_members = c.ok("GET", &members, &alice, None, StatusCode::OK).await;
+    let flags: Vec<(String, bool)> = team_members
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["email"].as_str().unwrap().to_owned(), m["service"].as_bool().unwrap()))
+        .collect();
+    assert!(flags.contains(&(bot_email.clone(), true)) && flags.contains(&(bob_email.clone(), false)));
+    c.ok(
+        "PUT",
+        &format!("{base}/members/{bot_id}"),
+        &alice,
+        Some(json!({ "role": "admin" })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    c.ok(
+        "DELETE",
+        &format!("{base}/members/{bot_id}"),
+        &alice,
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    // The database holds the same line when a handler does not.
+    let forced = sqlx::query("UPDATE org_members SET role = 'admin' WHERE org_id = $1 AND user_id = $2")
+        .bind(org_id)
+        .bind(bot_id)
+        .execute(&pool)
+        .await;
+    assert!(forced.is_err(), "a service account became an org admin");
+
+    // Another organization cannot adopt the account, or see that it exists.
+    let other = c
+        .ok(
+            "POST",
+            "/api/v1/orgs",
+            &mallory,
+            Some(json!({ "slug": unique("other"), "name": "Other" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let other_id: Uuid = other["id"].as_str().unwrap().parse().unwrap();
+    let other_base = format!("/api/v1/orgs/{other_id}");
+    let other_team = c
+        .ok(
+            "POST",
+            &format!("{other_base}/teams"),
+            &mallory,
+            Some(json!({ "slug": "team", "name": "Team" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let other_members = format!("{other_base}/teams/{}/members", other_team["id"].as_str().unwrap());
+    for address in [bot_email.clone(), format!("ghost@{slug}.service.invalid")] {
+        c.ok(
+            "PUT",
+            &other_members,
+            &mallory,
+            Some(json!({ "email": address, "role": "reader" })),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    c.ok(
+        "POST",
+        &format!("{other_base}/service-accounts/{bot_id}/tokens"),
+        &mallory,
+        Some(new_token.clone()),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    c.ok(
+        "DELETE",
+        &format!("{other_base}/service-accounts/{bot_id}"),
+        &mallory,
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let forced = sqlx::query("INSERT INTO org_members (org_id, user_id, role) VALUES ($1, $2, 'member')")
+        .bind(other_id)
+        .bind(bot_id)
+        .execute(&pool)
+        .await;
+    assert!(forced.is_err(), "a service account joined another organization");
+
+    // The token rotates itself; the admin revokes the chain.
+    let rotated = c
+        .ok(
+            "POST",
+            "/api/v1/me/tokens/current/rotate",
+            &bot,
+            None,
+            StatusCode::CREATED,
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok("GET", "/api/v1/me", &rotated, None, StatusCode::OK).await;
+    c.ok(
+        "DELETE",
+        &format!("{tokens}/{token_id}"),
+        &bob,
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    c.ok(
+        "DELETE",
+        &format!("{tokens}/{token_id}"),
+        &alice,
+        None,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    for dead in [&bot, &rotated] {
+        c.ok("GET", "/api/v1/me", dead, None, StatusCode::UNAUTHORIZED).await;
+    }
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_logs WHERE org_id = $1 AND action LIKE 'service_account.%' ORDER BY created_at",
+    )
+    .bind(org_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        [
+            "service_account.create",
+            "service_account.token.create",
+            "service_account.token.revoke"
+        ]
+    );
+
+    // Deleting the account ends its tokens and memberships; its pages stay.
+    let second = c
+        .ok("POST", &tokens, &alice, Some(new_token.clone()), StatusCode::CREATED)
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let account_uri = format!("{accounts}/{bot_id}");
+    c.ok("DELETE", &account_uri, &bob, None, StatusCode::FORBIDDEN).await;
+    c.ok("DELETE", &account_uri, &alice, None, StatusCode::NO_CONTENT).await;
+    c.ok("GET", "/api/v1/me", &second, None, StatusCode::UNAUTHORIZED).await;
+    c.ok("DELETE", &account_uri, &alice, None, StatusCode::NOT_FOUND).await;
+    c.ok("POST", &tokens, &alice, Some(new_token.clone()), StatusCode::NOT_FOUND)
+        .await;
+    let (erased_email, still_service, memberships): (String, bool, i64) = sqlx::query_as(
+        "SELECT u.email, u.service_org_id IS NOT NULL, \
+                (SELECT count(*) FROM org_members m WHERE m.user_id = u.id) FROM users u WHERE u.id = $1",
+    )
+    .bind(bot_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(erased_email.ends_with("@deleted.invalid") && !still_service && memberships == 0);
+    let kept = c.ok("GET", &pages, &bob, None, StatusCode::OK).await;
+    assert_eq!(kept.as_array().unwrap().len(), 1);
+    // The name is free again.
+    let again = c
+        .ok(
+            "POST",
+            &accounts,
+            &alice,
+            Some(json!({ "name": "review-bot" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let again_id: Uuid = again["user_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(again_id, bot_id);
+    let live = c
+        .ok(
+            "POST",
+            &format!("{accounts}/{again_id}/tokens"),
+            &alice,
+            Some(new_token),
+            StatusCode::CREATED,
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // An organization takes its service accounts with it.
+    c.ok(
+        "DELETE",
+        &base,
+        &alice,
+        Some(json!({ "confirm": slug })),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    c.ok("GET", "/api/v1/me", &live, None, StatusCode::UNAUTHORIZED).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE service_org_id = $1")
+        .bind(org_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[actix_web::test]
+#[ignore = "requires PostgreSQL and Qdrant (docker compose up -d --wait)"]
+async fn the_last_person_leaves_with_the_service_accounts_of_their_org() {
+    let state = state(true).await;
+    let pool = state.pool.clone();
+    let c = Client {
+        app: test::init_service(App::new().app_data(state).configure(api::configure)).await,
+    };
+    let alice = c.login(&email("alice")).await;
+    let org = c
+        .ok(
+            "POST",
+            "/api/v1/orgs",
+            &alice,
+            Some(json!({ "slug": unique("solo"), "name": "Solo" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let org_id: Uuid = org["id"].as_str().unwrap().parse().unwrap();
+    let accounts = format!("/api/v1/orgs/{org_id}/service-accounts");
+    let account = c
+        .ok(
+            "POST",
+            &accounts,
+            &alice,
+            Some(json!({ "name": "bot" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let bot_id: Uuid = account["user_id"].as_str().unwrap().parse().unwrap();
+    let token = c
+        .ok(
+            "POST",
+            &format!("{accounts}/{bot_id}/tokens"),
+            &alice,
+            Some(json!({ "name": "p2p", "scope": "p2p" })),
+            StatusCode::CREATED,
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok("GET", "/api/v1/me", &token, None, StatusCode::OK).await;
+
+    // The account is no reason to keep the organization, and no heir to it.
+    c.ok("DELETE", "/api/v1/me", &alice, None, StatusCode::NO_CONTENT).await;
+    c.ok("GET", "/api/v1/me", &token, None, StatusCode::UNAUTHORIZED).await;
+    let orgs: i64 = sqlx::query_scalar("SELECT count(*) FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let deleted: bool = sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM users WHERE id = $1")
+        .bind(bot_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(orgs == 0 && deleted);
+}

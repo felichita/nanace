@@ -85,3 +85,20 @@ pub async fn readable_teams(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> ApiRe
             .await?,
     )
 }
+
+/// Whether the user is a service account (of any organization).
+pub async fn is_service_account(executor: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> ApiResult<bool> {
+    let service: Option<bool> = sqlx::query_scalar("SELECT service_org_id IS NOT NULL FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(executor)
+        .await?;
+    Ok(service.unwrap_or(false))
+}
+
+/// Refuses service accounts: for what only a person may do.
+pub async fn require_person(pool: &PgPool, user_id: Uuid) -> ApiResult<()> {
+    if is_service_account(pool, user_id).await? {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
