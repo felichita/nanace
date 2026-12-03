@@ -194,6 +194,14 @@ only for changed code, new evidence, or an explicit re-review request.
   `contexts::require_title_access`; everything else that writes keeps
   requiring `TeamRole::Writer`. Token management requires
   `AuthUser::require_session`.
+- A service account (`users.service_org_id`) never gets a session: every
+  path that issues one (Google sign-in, dev login) refuses its row and the
+  `.service.invalid` address. It is a non-admin member of its own
+  organization only; handlers and the membership trigger both hold that.
+  Only an org admin in an interactive session creates one or issues, lists
+  and revokes its tokens, and those handlers answer `404` for a user that is
+  not a service account of that organization, so they never mint a person's
+  token.
 - Store only hashes of tokens and login codes; never log or return a secret
   after creation. Session tokens never go in URLs.
 - The desktop app runs `nanace-p2p` as a sidecar it spawns from Rust (no

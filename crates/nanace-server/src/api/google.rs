@@ -5,6 +5,7 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::api::service_accounts;
 use crate::audit::{self, AuditEvent};
 use crate::error::{ApiError, ApiResult};
 use crate::oauth::{DesktopLogin, GoogleIdentity, GoogleOAuth, LoginError, LoginState, STATE_COOKIE, STATE_TTL};
@@ -210,14 +211,19 @@ async fn link_user(
         return Ok(id);
     }
 
-    let by_email: Option<(Uuid, Option<String>)> =
-        sqlx::query_as("SELECT id, google_sub FROM users WHERE email = $1 FOR UPDATE")
+    // Nobody signs in as a service account, whatever an identity provider
+    // says about its address.
+    if service_accounts::is_service_email(&identity.email) {
+        return Err(LoginError::AccountConflict.into());
+    }
+    let by_email: Option<(Uuid, Option<String>, bool)> =
+        sqlx::query_as("SELECT id, google_sub, service_org_id IS NOT NULL FROM users WHERE email = $1 FOR UPDATE")
             .bind(&identity.email)
             .fetch_optional(&mut **tx)
             .await?;
     match by_email {
-        Some((_, Some(_))) => Err(LoginError::AccountConflict.into()),
-        Some((id, None)) => {
+        Some((_, Some(_), _) | (_, _, true)) => Err(LoginError::AccountConflict.into()),
+        Some((id, None, false)) => {
             sqlx::query(
                 "UPDATE users SET google_sub = $2, last_login_at = now(), \
                  display_name = COALESCE(display_name, $3) WHERE id = $1",

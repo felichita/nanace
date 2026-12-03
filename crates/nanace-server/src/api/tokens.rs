@@ -34,8 +34,8 @@ struct CreateTokenRequest {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct TokenRow {
-    id: Uuid,
+pub(crate) struct TokenRow {
+    pub(crate) id: Uuid,
     name: String,
     token_prefix: String,
     scope: String,
@@ -48,37 +48,42 @@ struct TokenRow {
 }
 
 #[derive(Serialize)]
-struct CreatedToken {
+pub(crate) struct CreatedToken {
     #[serde(flatten)]
-    row: TokenRow,
+    pub(crate) row: TokenRow,
     /// Shown once; only its hash is stored.
     token: String,
 }
 
-async fn create_token(
-    state: web::Data<AppState>,
-    user: AuthUser,
-    body: web::Json<CreateTokenRequest>,
-) -> ApiResult<HttpResponse> {
-    user.require_session()?;
-    let name = validate::display_name("name", &body.name)?;
-    let days = body.expires_in_days.unwrap_or(DEFAULT_EXPIRY_DAYS);
+/// The lifetime a new token gets: the requested one, or the default.
+pub(crate) fn expiry_days(requested: Option<i32>) -> ApiResult<i32> {
+    let days = requested.unwrap_or(DEFAULT_EXPIRY_DAYS);
     if !(1..=MAX_EXPIRY_DAYS).contains(&days) {
         return Err(ApiError::BadRequest("expires_in_days must be 1-365".to_owned()));
     }
-    let token = format!("{PAT_PREFIX}{}", random_token(32)?);
+    Ok(days)
+}
 
-    let mut tx = state.pool.begin().await?;
-    // Serializes concurrent creations by the same user for the count check.
+/// Inserts a new token of `owner`, the first of its rotation chain. The
+/// caller has decided that the token may exist and records the audit entry.
+pub(crate) async fn issue(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    owner: Uuid,
+    name: &str,
+    scope: TokenScope,
+    days: i32,
+) -> ApiResult<CreatedToken> {
+    let token = format!("{PAT_PREFIX}{}", random_token(32)?);
+    // Serializes concurrent creations for the same user for the count check.
     sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(user.user_id)
-        .execute(&mut *tx)
+        .bind(owner)
+        .execute(&mut **tx)
         .await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",
     )
-    .bind(user.user_id)
-    .fetch_one(&mut *tx)
+    .bind(owner)
+    .fetch_one(&mut **tx)
     .await?;
     if active >= MAX_ACTIVE_TOKENS {
         return Err(ApiError::Conflict(
@@ -91,14 +96,28 @@ async fn create_token(
          RETURNING id, name, token_prefix, scope, created_at, expires_at, last_used_at, revoked_at, rotated_at",
     )
     .bind(Uuid::new_v4())
-    .bind(user.user_id)
-    .bind(&name)
+    .bind(owner)
+    .bind(name)
     .bind(sha256_hex(&token))
     .bind(&token[..DISPLAY_PREFIX_LEN])
-    .bind(body.scope.as_str())
+    .bind(scope.as_str())
     .bind(days)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
+    Ok(CreatedToken { row, token })
+}
+
+async fn create_token(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    body: web::Json<CreateTokenRequest>,
+) -> ApiResult<HttpResponse> {
+    user.require_session()?;
+    let name = validate::display_name("name", &body.name)?;
+    let days = expiry_days(body.expires_in_days)?;
+
+    let mut tx = state.pool.begin().await?;
+    let created = issue(&mut tx, user.user_id, &name, body.scope, days).await?;
     audit::record(
         &mut *tx,
         AuditEvent {
@@ -106,29 +125,33 @@ async fn create_token(
             actor: user.user_id,
             action: "token.create",
             resource_type: "api_token",
-            resource_id: Some(row.id),
+            resource_id: Some(created.row.id),
             details: serde_json::json!({ "scope": body.scope, "expires_in_days": days }),
         },
     )
     .await?;
     tx.commit().await?;
-    Ok(HttpResponse::Created().json(CreatedToken { row, token }))
+    Ok(HttpResponse::Created().json(created))
 }
 
-async fn list_tokens(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
-    let rows: Vec<TokenRow> = sqlx::query_as(
+/// Every token of `owner`, newest first; never the secrets.
+pub(crate) async fn list_of(pool: &sqlx::PgPool, owner: Uuid) -> ApiResult<Vec<TokenRow>> {
+    Ok(sqlx::query_as(
         "SELECT id, name, token_prefix, scope, created_at, expires_at, last_used_at, revoked_at, rotated_at \
          FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
     )
-    .bind(user.user_id)
-    .fetch_all(&state.pool)
-    .await?;
-    Ok(HttpResponse::Ok().json(rows))
+    .bind(owner)
+    .fetch_all(pool)
+    .await?)
+}
+
+async fn list_tokens(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
+    Ok(HttpResponse::Ok().json(list_of(&state.pool, user.user_id).await?))
 }
 
 async fn revoke_token(state: web::Data<AppState>, user: AuthUser, path: web::Path<Uuid>) -> ApiResult<HttpResponse> {
     user.require_session()?;
-    revoke(&state, &user, path.into_inner()).await
+    revoke(&state, Revocation::own(user.user_id), path.into_inner()).await
 }
 
 /// Revokes the token that authenticates this request (sign-out for clients
@@ -139,7 +162,7 @@ async fn revoke_current_token(state: web::Data<AppState>, user: AnyScopeUser) ->
             "request is not authenticated with a token".to_owned(),
         ));
     };
-    revoke(&state, &user, id).await
+    revoke(&state, Revocation::own(user.user_id), id).await
 }
 
 /// How long a rotated token keeps working, so clients that already loaded it
@@ -216,8 +239,27 @@ async fn rotate_current_token(state: web::Data<AppState>, user: AnyScopeUser) ->
     Ok(HttpResponse::Created().json(CreatedToken { row, token }))
 }
 
+/// Whose token is revoked, and who does it.
+pub(crate) struct Revocation {
+    /// The user the token belongs to.
+    pub(crate) owner: Uuid,
+    pub(crate) actor: Uuid,
+    /// Set when an org admin revokes a token of the org's service account.
+    pub(crate) service_org: Option<Uuid>,
+}
+
+impl Revocation {
+    fn own(user_id: Uuid) -> Self {
+        Self {
+            owner: user_id,
+            actor: user_id,
+            service_org: None,
+        }
+    }
+}
+
 /// Revokes the token and every other token of its rotation chain.
-async fn revoke(state: &AppState, user: &AuthUser, token_id: Uuid) -> ApiResult<HttpResponse> {
+pub(crate) async fn revoke(state: &AppState, who: Revocation, token_id: Uuid) -> ApiResult<HttpResponse> {
     let mut tx = state.pool.begin().await?;
     let chains: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE api_tokens SET revoked_at = now() \
@@ -226,7 +268,7 @@ async fn revoke(state: &AppState, user: &AuthUser, token_id: Uuid) -> ApiResult<
          RETURNING chain_id",
     )
     .bind(token_id)
-    .bind(user.user_id)
+    .bind(who.owner)
     .fetch_all(&mut *tx)
     .await?;
     let Some(chain_id) = chains.first().copied() else {
@@ -236,20 +278,28 @@ async fn revoke(state: &AppState, user: &AuthUser, token_id: Uuid) -> ApiResult<
     audit::record(
         &mut *tx,
         AuditEvent {
-            org_id: None,
-            actor: user.user_id,
-            action: "token.revoke",
+            org_id: who.service_org,
+            actor: who.actor,
+            action: if who.service_org.is_some() {
+                "service_account.token.revoke"
+            } else {
+                "token.revoke"
+            },
             resource_type: "api_token",
             resource_id: Some(token_id),
-            details: serde_json::json!({ "revoked_in_chain": revoked }),
+            details: match who.service_org {
+                Some(_) => serde_json::json!({ "revoked_in_chain": revoked, "user_id": who.owner }),
+                None => serde_json::json!({ "revoked_in_chain": revoked }),
+            },
         },
     )
     .await?;
     // A P2P peer announced with this token stops being present with it. Last
-    // in the transaction: from here on it runs under row-level security.
-    db::enter_user_scope(&mut tx, user.user_id).await?;
+    // in the transaction: from here on it runs under row-level security, as
+    // the token's owner (presence is the owner's, whoever revokes).
+    db::enter_user_scope(&mut tx, who.owner).await?;
     sqlx::query("DELETE FROM p2p_presence WHERE user_id = $1 AND auth_chain_id = $2")
-        .bind(user.user_id)
+        .bind(who.owner)
         .bind(chain_id)
         .execute(&mut *tx)
         .await?;

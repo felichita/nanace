@@ -350,6 +350,35 @@ The desktop app adds two parameters to the login request:
 - Tokens carry the user's identity only; team permissions still come from
   PostgreSQL on every request.
 
+**Service accounts** are users that agents and automation act as. They need
+no mailbox and no identity provider:
+
+- **Who creates them:** an org admin, in an interactive session
+  (`POST /orgs/{org}/service-accounts`). The same admin issues, lists and
+  revokes the account's tokens. An access token of the admin cannot do any of
+  this, so a leaked one mints nothing.
+- **Identity:** an ordinary `users` row with `service_org_id` set. Its email
+  is `<name>@<org slug>.service.invalid`; `.invalid` is a reserved top-level
+  domain, so no person and no identity provider can own the address.
+- **Never signs in:** Google sign-in and dev login refuse the address and the
+  row, and an address in that namespace cannot be invited as a person.
+  Without a session it cannot create or revoke tokens by id, delete itself or
+  mint for others; its tokens rotate and revoke themselves like any other.
+- **One organization:** it is a member of the organization that owns it and
+  of no other, and it cannot create one.
+- **Never an admin:** not of the organization and not of a team. Team admins
+  give it `reader`, `agent` or `writer` like any member; `agent` is the role
+  meant for it.
+- **Enforced twice:** handlers check all of the above, and a trigger on
+  `org_members` and `team_members` refuses a membership outside the owning
+  organization or with the role `admin`.
+- **End of life:** deleting the account (or its organization) erases it like
+  a person's account: tokens, memberships and P2P peers go, pages stay with
+  their teams. Removing it from the organization is refused; it is deleted
+  instead.
+- **Audit:** `service_account.create`, `.delete`, `.token.create` and
+  `.token.revoke`, with the admin as the actor.
+
 ### Links and graph [built]
 
 - **Link syntax:** a context links to another with `[[Title]]` or
@@ -401,14 +430,16 @@ The desktop app adds two parameters to the login request:
 - **Organizations:** those where the caller is the only member are deleted.
   Pages in shared teams stay with the team.
 - **Last admin:** refused while the caller is the last admin of an
-  organization that still has members.
+  organization that still has other people in it. Service accounts do not
+  count: an organization left with only them is deleted.
 - **Signing in again** with the same email starts a new, empty account.
 
 **`DELETE /orgs/{org}`** (org admin, confirmed with the slug) deletes the
 organization:
 
-- **What goes:** teams, pages, links, trash, the org's audit history and its
-  Qdrant collection. Pages are removed by the foreign-key cascade, which
+- **What goes:** teams, pages, links, trash, the org's audit history, its
+  service accounts (with their tokens and P2P peers) and its Qdrant
+  collection. Pages are removed by the foreign-key cascade, which
   PostgreSQL runs without row security.
 - **What stays:** an `org.delete` entry with no org.
 
@@ -874,6 +905,10 @@ Claude Desktop / Claude Code                   |  desktop app
 | `GET` | `/api/v1/orgs/{org}/members` | Org admin; members with their teams |
 | `PUT` | `/api/v1/orgs/{org}/members/{user}` | Org admin; role `admin` or `member` (not the last admin) |
 | `DELETE` | `/api/v1/orgs/{org}/members/{user}` | Org admin; removes from the org and all its teams (not the last admin) |
+| `GET/POST` | `/api/v1/orgs/{org}/service-accounts` | Org admin / org admin, session only |
+| `DELETE` | `/api/v1/orgs/{org}/service-accounts/{user}` | Org admin, session only; erases the account |
+| `GET/POST` | `/api/v1/orgs/{org}/service-accounts/{user}/tokens` | Org admin / org admin, session only; the token is shown once |
+| `DELETE` | `/api/v1/orgs/{org}/service-accounts/{user}/tokens/{id}` | Org admin, session only; revokes the rotation chain |
 | `GET/POST` | `/api/v1/orgs/{org}/teams` | Org member / org admin |
 | `GET/PUT` | `/api/v1/orgs/{org}/teams/{team}/members` | Team member or org admin / team admin or org admin |
 | `DELETE` | `/api/v1/orgs/{org}/teams/{team}/members/{user}` | Team admin or org admin |
