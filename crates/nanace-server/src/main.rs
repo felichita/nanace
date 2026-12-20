@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
         pool,
         vectors,
         embedder,
-        jwt: JwtKeys::new(&config.jwt_secret, config.jwt_ttl_secs),
+        jwt: JwtKeys::new(&config.jwt_secret, config.jwt_ttl_secs)?,
         dev_login: config.dev_login,
         google,
         frontend_url: config.frontend_url.clone(),

@@ -36,7 +36,8 @@ async fn state(dev_login: bool) -> web::Data<AppState> {
         jwt: JwtKeys::new(
             &SecretString::from("test-secret-0123456789abcdef-0123456789".to_owned()),
             600,
-        ),
+        )
+        .unwrap(),
         dev_login,
         google: None,
         frontend_url: "http://127.0.0.1/auth/complete".to_owned(),
