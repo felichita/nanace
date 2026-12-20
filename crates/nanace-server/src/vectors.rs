@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use nanace_core::chunk_markdown;
+use nanace_core::{chunk_markdown, embedding_input_hash};
 use nanace_embed::{EmbedError, Embedder};
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use qdrant_client::qdrant::value::Kind;
@@ -17,7 +17,7 @@ use qdrant_client::qdrant::vector_output::Vector;
 use qdrant_client::qdrant::{
     Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder, Distance, FieldType,
     Filter, GetPointsBuilder, PayloadIncludeSelector, PointId, PointStruct, QueryBatchPointsBuilder,
-    QueryPointsBuilder, Range, UpsertPointsBuilder, VectorParamsBuilder,
+    QueryPointsBuilder, Range, ScrollPointsBuilder, UpsertPointsBuilder, VectorParamsBuilder,
 };
 use qdrant_client::{Payload, Qdrant};
 use uuid::Uuid;
@@ -31,7 +31,16 @@ const POINT_NAMESPACE: Uuid = Uuid::from_u128(0x6e61_6e61_6365_4000_8000_0000_63
 pub struct Chunk {
     pub text: String,
     pub vector: Vec<f32>,
+    /// [`embedding_input_hash`] of what `vector` was computed from; stored
+    /// with the point so a later update can reuse the vector.
+    pub input_hash: String,
 }
+
+/// Vectors a context already has in Qdrant, keyed by [`Chunk::input_hash`].
+pub type KnownVectors = HashMap<String, Vec<f32>>;
+
+/// Points read per Qdrant request when loading a context's vectors.
+const SCROLL_PAGE: u32 = 256;
 
 pub struct ChunkHit {
     pub context_id: Uuid,
@@ -61,17 +70,65 @@ pub struct VectorStore {
 /// chunk carries the document's topic; blank content still gets one chunk so
 /// the context is searchable by title.
 pub async fn embed_context(embedder: &dyn Embedder, title: &str, content: &str) -> Result<Vec<Chunk>, EmbedError> {
+    let (chunks, _) = embed_context_reusing(embedder, title, content, KnownVectors::new()).await?;
+    Ok(chunks)
+}
+
+/// [`embed_context`] that runs the model only for chunks missing from
+/// `known`, so editing a long page costs as much as the part that changed.
+/// Also returns how many chunks were embedded.
+pub async fn embed_context_reusing(
+    embedder: &dyn Embedder,
+    title: &str,
+    content: &str,
+    mut known: KnownVectors,
+) -> Result<(Vec<Chunk>, usize), EmbedError> {
     let mut texts = chunk_markdown(content, CHUNK_MAX_BYTES);
     if texts.is_empty() {
         texts.push(String::new());
     }
-    let inputs = texts.iter().map(|t| format!("{title}\n\n{t}")).collect();
-    let vectors = embedder.embed_passages(inputs).await?;
-    Ok(texts
+    let hashes: Vec<String> = texts
+        .iter()
+        .map(|t| embedding_input_hash(title, t, embedder.model_id()))
+        .collect();
+    let mut missing: Vec<&str> = Vec::new();
+    let mut inputs = Vec::new();
+    for (text, hash) in texts.iter().zip(&hashes) {
+        if !known.contains_key(hash) && !missing.contains(&hash.as_str()) {
+            missing.push(hash);
+            inputs.push(format!("{title}\n\n{text}"));
+        }
+    }
+    let embedded = missing.len();
+    let vectors = if inputs.is_empty() {
+        Vec::new()
+    } else {
+        embedder.embed_passages(inputs).await?
+    };
+    if vectors.len() != embedded {
+        return Err(EmbedError::CountMismatch {
+            expected: embedded,
+            got: vectors.len(),
+        });
+    }
+    let missing: Vec<String> = missing.into_iter().map(str::to_owned).collect();
+    known.extend(missing.into_iter().zip(vectors));
+    let chunks = texts
         .into_iter()
-        .zip(vectors)
-        .map(|(text, vector)| Chunk { text, vector })
-        .collect())
+        .zip(hashes)
+        .map(|(text, input_hash)| {
+            let vector = known
+                .get(&input_hash)
+                .cloned()
+                .ok_or(EmbedError::CountMismatch { expected: 1, got: 0 })?;
+            Ok(Chunk {
+                text,
+                vector,
+                input_hash,
+            })
+        })
+        .collect::<Result<Vec<_>, EmbedError>>()?;
+    Ok((chunks, embedded))
 }
 
 pub fn collection_name(org_id: Uuid) -> String {
@@ -169,6 +226,7 @@ impl VectorStore {
                     "context_id": context_id.to_string(),
                     "chunk_index": index,
                     "text": chunk.text,
+                    "input_hash": chunk.input_hash,
                 }))
                 .context("chunk payload is not a JSON object")?;
                 Ok(PointStruct::new(point_id(context_id, index), chunk.vector, payload))
@@ -199,6 +257,48 @@ impl VectorStore {
             .await
             .context("failed to delete stale context points")?;
         Ok(())
+    }
+
+    /// The context's stored vectors by the hash of their embedding input.
+    /// Points written before the hash was stored are left out, as are vectors
+    /// of another size: the caller embeds those chunks again.
+    pub async fn context_vectors(&self, org_id: Uuid, context_id: Uuid) -> anyhow::Result<KnownVectors> {
+        let name = collection_name(org_id);
+        let mut known = KnownVectors::new();
+        if !self.client.collection_exists(&name).await? {
+            return Ok(known);
+        }
+        let mut offset: Option<PointId> = None;
+        loop {
+            let mut request = ScrollPointsBuilder::new(&name)
+                .filter(Filter::must([Condition::matches("context_id", context_id.to_string())]))
+                .limit(SCROLL_PAGE)
+                .with_vectors(true)
+                .with_payload(PayloadIncludeSelector::new(vec!["input_hash".to_owned()]));
+            if let Some(offset) = offset {
+                request = request.offset(offset);
+            }
+            let page = self
+                .client
+                .scroll(request)
+                .await
+                .context("failed to read context vectors")?;
+            for point in page.result {
+                let Some(hash) = payload_string(&point.payload, "input_hash") else {
+                    continue;
+                };
+                let Some(Vector::Dense(dense)) = point.vectors.and_then(|v| v.get_vector()) else {
+                    continue;
+                };
+                if u64::try_from(dense.data.len()).is_ok_and(|len| len == self.dimensions) {
+                    known.insert(hash, dense.data);
+                }
+            }
+            offset = page.next_page_offset;
+            if offset.is_none() {
+                return Ok(known);
+            }
+        }
     }
 
     /// Deletes the org's collection, if any.
@@ -376,6 +476,69 @@ mod tests {
         assert_eq!(point_id(ctx, 0), point_id(ctx, 0));
         assert_ne!(point_id(ctx, 0), point_id(ctx, 1));
         assert_ne!(point_id(ctx, 0), point_id(Uuid::from_u128(2), 0));
+    }
+
+    fn known(chunks: &[Chunk]) -> KnownVectors {
+        chunks
+            .iter()
+            .map(|c| (c.input_hash.clone(), c.vector.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_changed_chunks_are_embedded() {
+        let embedder = nanace_embed::HashingEmbedder::new(16);
+        let section = |n: usize| format!("# Section {n}\n\n{}", format!("word{n} ").repeat(200));
+        let old: String = (0..6).map(section).collect::<Vec<_>>().join("\n\n");
+        let stored = embed_context(&embedder, "Index", &old).await.unwrap();
+        assert!(stored.len() >= 6);
+
+        // Appending leaves every earlier chunk as it was.
+        let new = format!("{old}\n\n{}", section(6));
+        let (chunks, embedded) = embed_context_reusing(&embedder, "Index", &new, known(&stored))
+            .await
+            .unwrap();
+        assert_eq!(embedded, chunks.len() - stored.len());
+        assert!(embedded > 0 && embedded < stored.len());
+
+        // The result is what embedding the whole page gives.
+        let full = embed_context(&embedder, "Index", &new).await.unwrap();
+        assert_eq!(chunks.len(), full.len());
+        for (reused, fresh) in chunks.iter().zip(&full) {
+            assert_eq!(reused.text, fresh.text);
+            assert_eq!(reused.vector, fresh.vector);
+            assert_eq!(reused.input_hash, fresh.input_hash);
+        }
+
+        // Nothing changed: the model is not run at all.
+        let (_, embedded) = embed_context_reusing(&embedder, "Index", &new, known(&full))
+            .await
+            .unwrap();
+        assert_eq!(embedded, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_title_embeds_every_chunk_again() {
+        // The title is part of each chunk's input, so no stored vector fits.
+        let embedder = nanace_embed::HashingEmbedder::new(16);
+        let content = "# One\n\nalpha\n\n# Two\n\nbeta";
+        let stored = embed_context(&embedder, "Old title", content).await.unwrap();
+        let (chunks, embedded) = embed_context_reusing(&embedder, "New title", content, known(&stored))
+            .await
+            .unwrap();
+        assert_eq!(embedded, chunks.len());
+    }
+
+    #[tokio::test]
+    async fn repeated_chunks_are_embedded_once() {
+        let embedder = nanace_embed::HashingEmbedder::new(16);
+        let block = "same ".repeat(250);
+        let content = format!("# A\n\n{block}\n\n# A\n\n{block}");
+        let (chunks, embedded) = embed_context_reusing(&embedder, "T", &content, KnownVectors::new())
+            .await
+            .unwrap();
+        assert_eq!((chunks.len(), embedded), (2, 1));
+        assert_eq!(chunks[0].vector, chunks[1].vector);
     }
 
     #[test]

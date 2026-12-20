@@ -1,7 +1,7 @@
 {
   "name": "nanace-desktop",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -38,7 +38,7 @@
     "jsdom": "29.1.1",
     "tailwindcss": "4.3.3",
     "typescript": "7.0.2",
-    "vite": "8.3.5",
+    "vite": "8.3.7",
     "vitest": "4.1.12"
   }
 }

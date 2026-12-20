@@ -77,7 +77,7 @@ async fn state(google: Option<GoogleOAuth>) -> web::Data<AppState> {
         pool,
         vectors: VectorStore::connect(&qdrant_url, 384).unwrap(),
         embedder: Arc::new(HashingEmbedder::new(384)),
-        jwt: JwtKeys::new(&SecretString::from(JWT_SECRET.to_owned()), 600),
+        jwt: JwtKeys::new(&SecretString::from(JWT_SECRET.to_owned()), 600).unwrap(),
         dev_login: true,
         google,
         frontend_url: FRONTEND.to_owned(),

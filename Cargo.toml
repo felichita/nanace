@@ -5,7 +5,7 @@ members = ["crates/nanace-core", "crates/nanace-embed", "crates/nanace-mcp", "cr
 exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.90"
@@ -26,7 +26,7 @@ getrandom = "0.4"
 hmac = "0.13"
 fastembed = { version = "7.5", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls"] }
 libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "ping", "relay", "dcutr", "autonat", "request-response", "json", "macros", "ed25519"] }
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 qdrant-client = "1.20"
 prometheus = { version = "0.14", default-features = false }
 regex = "1.13"

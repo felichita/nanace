@@ -43,7 +43,7 @@ pub async fn start_api() -> (String, String) {
         pool,
         vectors: VectorStore::connect(&qdrant_url, 384).unwrap(),
         embedder: Arc::new(HashingEmbedder::new(384)),
-        jwt: JwtKeys::new(&secret, 3600),
+        jwt: JwtKeys::new(&secret, 3600).unwrap(),
         dev_login: true,
         google: None,
         frontend_url: "http://127.0.0.1/auth/complete".to_owned(),
