@@ -38,7 +38,8 @@ async fn start_api() -> String {
         jwt: JwtKeys::new(
             &SecretString::from("mcp-test-secret-0123456789abcdef-0123".to_owned()),
             600,
-        ),
+        )
+        .unwrap(),
         dev_login: true,
         google: None,
         frontend_url: "http://127.0.0.1/auth/complete".to_owned(),

@@ -41,19 +41,20 @@ pub struct JwtKeys {
 }
 
 impl JwtKeys {
-    pub fn new(secret: &SecretString, ttl_secs: u64) -> Self {
+    /// Fails for an empty secret; `Config` already requires a long one.
+    pub fn new(secret: &SecretString, ttl_secs: u64) -> anyhow::Result<Self> {
         let bytes = secret.expose_secret().as_bytes();
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[ISSUER]);
         validation.set_audience(&[AUDIENCE]);
         validation.leeway = 30;
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        Self {
-            encoding: EncodingKey::from_secret(bytes),
-            decoding: DecodingKey::from_secret(bytes),
+        Ok(Self {
+            encoding: EncodingKey::from_secret(bytes).context("invalid JWT secret")?,
+            decoding: DecodingKey::from_secret(bytes).context("invalid JWT secret")?,
             validation,
             ttl_secs,
-        }
+        })
     }
 
     pub fn ttl_secs(&self) -> u64 {
@@ -322,7 +323,7 @@ mod tests {
     use super::*;
 
     fn keys(secret: &str, ttl: u64) -> JwtKeys {
-        JwtKeys::new(&SecretString::from(secret.to_owned()), ttl)
+        JwtKeys::new(&SecretString::from(secret.to_owned()), ttl).unwrap()
     }
 
     #[test]
