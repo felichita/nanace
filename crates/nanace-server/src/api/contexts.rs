@@ -95,10 +95,12 @@ struct ContextSummary {
 pub(crate) async fn embed_context(state: &AppState, title: &str, content: &str) -> ApiResult<Vec<Chunk>> {
     vectors::embed_context(state.embedder.as_ref(), title, content)
         .await
-        .map_err(|err| {
-            tracing::error!(event = "embedding_failed", component = LOG_COMPONENT, error = %err, "embedding failed");
-            ApiError::Unavailable("embedding service")
-        })
+        .map_err(embedding_unavailable)
+}
+
+fn embedding_unavailable(err: nanace_embed::EmbedError) -> ApiError {
+    tracing::error!(event = "embedding_failed", component = LOG_COMPONENT, error = %err, "embedding failed");
+    ApiError::Unavailable("embedding service")
 }
 
 /// Team, title and author of a context the caller can read; `NotFound`
@@ -415,10 +417,21 @@ async fn update_context(
     }
 
     let new_hash = embedding_input_hash(&input.title, &input.content, state.embedder.model_id());
-    let chunks = if new_hash == old_hash {
-        None
+    // Only chunks whose text changed go through the model: embedding a long
+    // page in full on every edit is what costs time and memory.
+    let (chunks, embedded_chunks) = if new_hash == old_hash {
+        (None, 0)
     } else {
-        Some(embed_context(&state, &input.title, &input.content).await?)
+        let known = state
+            .vectors
+            .context_vectors(org_id, context_id)
+            .await
+            .map_err(vector_store_unavailable)?;
+        let (chunks, embedded) =
+            vectors::embed_context_reusing(state.embedder.as_ref(), &input.title, &input.content, known)
+                .await
+                .map_err(embedding_unavailable)?;
+        (Some(chunks), embedded)
     };
 
     let row: ContextRow = sqlx::query_as(
@@ -466,7 +479,11 @@ async fn update_context(
             action: "context.update",
             resource_type: "context",
             resource_id: Some(context_id),
-            details: serde_json::json!({ "team_id": team_id, "reembedded": chunks.is_some() }),
+            details: serde_json::json!({
+                "team_id": team_id,
+                "reembedded": chunks.is_some(),
+                "embedded_chunks": embedded_chunks,
+            }),
         },
     )
     .await?;

@@ -1928,6 +1928,133 @@ async fn search_snippets_never_show_stale_vector_text() {
 
 #[actix_web::test]
 #[ignore = "requires PostgreSQL and Qdrant (docker compose up -d --wait)"]
+async fn updating_a_long_page_embeds_only_what_changed() {
+    let state = state(true).await;
+    let pool = state.pool.clone();
+    let c = Client {
+        app: test::init_service(App::new().app_data(state).configure(api::configure)).await,
+    };
+    let alice = c.login(&email("alice")).await;
+    let org = c
+        .ok(
+            "POST",
+            "/api/v1/orgs",
+            &alice,
+            Some(json!({ "slug": unique("incr"), "name": "Incremental" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let org_id: Uuid = org["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/v1/orgs/{org_id}");
+    let team = c
+        .ok(
+            "POST",
+            &format!("{base}/teams"),
+            &alice,
+            Some(json!({ "slug": "ops", "name": "Ops" })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let team_id = team["id"].as_str().unwrap();
+    // Sized so that every section is exactly one chunk: too long to share a
+    // chunk with its neighbor, short enough not to be split.
+    let section = |n: usize, word: &str| format!("# Section {n}\n\n{}", format!("{word} ").repeat(150));
+    let sections: Vec<String> = ["postgres", "vault", "envoy", "pulumi", "ansible", "qdrant"]
+        .iter()
+        .enumerate()
+        .map(|(n, word)| section(n, word))
+        .collect();
+    let old = sections.join("\n\n");
+    let page = c
+        .ok(
+            "POST",
+            &format!("{base}/teams/{team_id}/contexts"),
+            &alice,
+            Some(json!({ "title": "Index", "content": old })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let page_id: Uuid = page["id"].as_str().unwrap().parse().unwrap();
+    let embedded_by_last_update = || async {
+        let details: serde_json::Value = sqlx::query_scalar(
+            "SELECT details FROM audit_logs WHERE action = 'context.update' AND resource_id = $1 \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(page_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        details["embedded_chunks"].as_u64().unwrap()
+    };
+    // `contexts` is hidden from the test pool by RLS; the chunker gives the
+    // same count the server stores.
+    let chunk_count = |content: &str| nanace_core::chunk_markdown(content, nanace_server::CHUNK_MAX_BYTES).len() as u64;
+    let before = chunk_count(&old);
+    assert_eq!(before, 6);
+
+    let uri = format!("{base}/contexts/{page_id}");
+    let put = |content: String, title: &'static str| {
+        c.ok(
+            "PUT",
+            &uri,
+            &alice,
+            Some(json!({ "title": title, "content": content })),
+            StatusCode::OK,
+        )
+    };
+    // One appended section: only its chunks go through the model.
+    let appended = format!("{old}\n\n{}", section(6, "keycloak"));
+    put(appended.clone(), "Index").await;
+    assert_eq!(chunk_count(&appended), 7);
+    assert_eq!(embedded_by_last_update().await, 1);
+
+    // Reused and new chunks are both searchable.
+    for word in ["vault", "keycloak"] {
+        let hits = c
+            .ok(
+                "POST",
+                &format!("{base}/search"),
+                &alice,
+                Some(json!({ "query": word })),
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(hits[0]["context_id"], page_id.to_string(), "{word}");
+        assert!(hits[0]["snippet"].as_str().unwrap().contains(word), "{word}");
+    }
+
+    // A section removed from the middle: nothing new to embed, and its
+    // points are gone.
+    let mut shorter = sections.clone();
+    shorter.remove(2);
+    let shorter = shorter.join("\n\n");
+    put(shorter.clone(), "Index").await;
+    assert_eq!(embedded_by_last_update().await, 0);
+    assert_eq!(chunk_count(&shorter), 5);
+    let hits = c
+        .ok(
+            "POST",
+            &format!("{base}/search"),
+            &alice,
+            Some(json!({ "query": "envoy" })),
+            StatusCode::OK,
+        )
+        .await;
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| !hit["snippet"].as_str().unwrap().contains("envoy")),
+        "{hits}"
+    );
+
+    // The title is part of every chunk's input: renaming embeds all of them.
+    put(shorter.clone(), "Catalog").await;
+    assert_eq!(embedded_by_last_update().await, chunk_count(&shorter));
+}
+
+#[actix_web::test]
+#[ignore = "requires PostgreSQL and Qdrant (docker compose up -d --wait)"]
 async fn policy_and_wiki_pages_are_written_only_by_team_admins() {
     let state = state(true).await;
     let pool = state.pool.clone();

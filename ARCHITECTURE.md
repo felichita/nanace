@@ -131,7 +131,8 @@ Roles are a closed set enforced by `CHECK` constraints and the
 - One collection per organization: `contexts_<org uuid>`.
 - One point per markdown chunk:
   - vector: embedding of `"<title>\n\n<chunk>"`
-  - payload: `org_id`, `team_id`, `context_id`, `chunk_index`, `text`
+  - payload: `org_id`, `team_id`, `context_id`, `chunk_index`, `text`,
+    `input_hash` (hash of model, title and chunk text)
   - payload indexes on `team_id`, `context_id`, `chunk_index`
 - Used for semantic search only. PostgreSQL holds the canonical content and
   permissions.
@@ -762,6 +763,12 @@ example after moving to a new Qdrant or changing the model:
   headings first, then paragraphs, under the model's 512-token window.
 - `contexts.embedding_hash` covers model, title, and content: edits that only
   change tags skip re-embedding.
+- An update embeds only the chunks that changed: the page's stored vectors
+  are read back and reused where a point's `input_hash` matches the new
+  chunk. A new title changes every chunk's input, and points written before
+  `input_hash` existed are not reused, so both embed the whole page once.
+- Inference runs in batches of 8 chunks: peak memory grows with the batch and
+  ONNX Runtime does not return it.
 - `HashingEmbedder` (`NANACE_EMBEDDER=hashing`) is a deterministic lexical
   stand-in for tests and offline work. It is not semantic.
 - Changing the model requires re-indexing, because vectors from different
