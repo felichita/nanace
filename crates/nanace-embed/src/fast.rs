@@ -11,7 +11,11 @@ use crate::{EmbedError, Embedder};
 const BGE_QUERY_INSTRUCTION: &str = "Represent this sentence for searching relevant passages: ";
 const MODEL_ID: &str = FastEmbedder::MODEL_ID;
 const DIMENSIONS: usize = FastEmbedder::DIMENSIONS;
-const BATCH_SIZE: usize = 32;
+/// Chunks per inference call. Peak memory grows with the batch (every chunk
+/// is padded to the longest and attention is quadratic in its length) and
+/// ONNX Runtime keeps what it allocated, so a large batch of full-length
+/// chunks sets the process's memory for good.
+const BATCH_SIZE: usize = 8;
 
 /// Local `bge-small-en-v1.5` inference via ONNX Runtime. Inference is
 /// CPU-bound and runs on Tokio's blocking pool, one batch at a time.
