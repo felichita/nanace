@@ -1144,7 +1144,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("nanace (GPUI prototype)".into()),
+                    title: Some("Nanace (GPUI prototype)".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(14.), px(13.))),
                 }),
