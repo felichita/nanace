@@ -13,8 +13,8 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use gpui_kit::assets::IconName;
 
-use crate::ui::{icon, initial, palette, team_icon};
-use crate::{Desktop, Route, drag_area, icon_button};
+use crate::ui::{drag_area, hint, icon, icon_button, initial, one_line, palette, selectable, team_icon};
+use crate::{Desktop, Route};
 
 const ROW_HEIGHT: f32 = 30.;
 
@@ -24,6 +24,18 @@ enum Row {
     Team(usize),
     Page(usize, usize),
     Empty,
+}
+
+fn menu_item(
+    window: &Entity<Desktop>,
+    label: &'static str,
+    name: IconName,
+    run: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+) -> PopupMenuItem {
+    let desktop = window.clone();
+    PopupMenuItem::new(label)
+        .icon(Icon::new(name))
+        .on_click(move |_, window, cx| desktop.update(cx, |this, cx| run(this, window, cx)))
 }
 
 impl Desktop {
@@ -52,15 +64,15 @@ impl Desktop {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let colors = palette(cx);
-        h_flex()
+        let row = h_flex()
             .id(label)
             .h(px(ROW_HEIGHT))
             .px_2()
             .gap_2()
             .rounded(px(6.))
             .text_color(if active { colors.ink } else { colors.ink_2 })
-            .when(active, |el| el.bg(colors.active).font_weight(FontWeight::MEDIUM))
-            .when(!active, |el| el.hover(|s| s.bg(colors.hover)))
+            .when(active, |el| el.font_weight(FontWeight::MEDIUM));
+        selectable(row, active, cx)
             .child(
                 h_flex()
                     .w(px(20.))
@@ -68,7 +80,7 @@ impl Desktop {
                     .justify_center()
                     .child(icon(name, 16., colors.ink_2)),
             )
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(one_line(label).flex_1())
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
     }
 
@@ -120,7 +132,7 @@ impl Desktop {
                 line.hover(|s| s.bg(colors.hover))
                     .child(icon(chevron, 12., colors.ink_3))
                     .child(team_icon(&team.id, &team.name, 18.))
-                    .child(div().flex_1().min_w_0().truncate().child(team.name.clone()))
+                    .child(one_line(team.name.clone()).flex_1())
                     .child(
                         buttons
                             .child(
@@ -155,15 +167,12 @@ impl Desktop {
                 let id = page.id.clone();
                 let active = self.route == Route::Page && self.page.as_ref().is_some_and(|p| p.id == id);
                 let editable = session.may_change(&page.team_id, &page.title);
-                line.pl(px(20.))
-                    .when(active, |el| {
-                        el.bg(colors.active)
-                            .text_color(colors.ink)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!active, |el| el.hover(|s| s.bg(colors.hover)))
+                let line = line
+                    .pl(px(20.))
+                    .when(active, |el| el.text_color(colors.ink).font_weight(FontWeight::MEDIUM));
+                selectable(line, active, cx)
                     .child(icon(IconName::FileText, 15., colors.ink_3))
-                    .child(div().flex_1().min_w_0().truncate().child(page.title.clone()))
+                    .child(one_line(page.title.clone()).flex_1())
                     .child(buttons.child(self.page_menu(("page-menu", ix), id.clone(), editable, cx)))
                     .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)))
                     .into_any_element()
@@ -183,24 +192,18 @@ impl Desktop {
         icon_button(id, IconName::Ellipsis)
             .xsmall()
             .dropdown_menu(move |menu, _, _| {
-                let (graph, trash) = (this.clone(), this.clone());
                 let (focus, page) = (page.clone(), page.clone());
-                menu.item(
-                    PopupMenuItem::new("Show in graph")
-                        .icon(Icon::new(IconName::Network))
-                        .on_click(move |_, window, cx| {
-                            graph.update(cx, |this, cx| this.open_graph(Some(focus.clone()), window, cx));
-                        }),
-                )
+                menu.item(menu_item(
+                    &this,
+                    "Show in graph",
+                    IconName::Network,
+                    move |this, window, cx| this.open_graph(Some(focus.clone()), window, cx),
+                ))
                 .when(editable, |menu| {
-                    menu.item(
-                        PopupMenuItem::new("Move to Trash")
-                            .icon(Icon::new(IconName::Trash))
-                            .danger()
-                            .on_click(move |_, window, cx| {
-                                trash.update(cx, |this, cx| this.trash_page(page.clone(), window, cx));
-                            }),
-                    )
+                    let trash = menu_item(&this, "Move to Trash", IconName::Trash, move |this, window, cx| {
+                        this.trash_page(page.clone(), window, cx);
+                    });
+                    menu.item(trash.danger())
                 })
             })
             .into_any_element()
@@ -245,13 +248,6 @@ impl Desktop {
                 let Some(session) = &session else {
                     return menu;
                 };
-                let item =
-                    |label: &'static str, name: IconName, open: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-                        let this = this.clone();
-                        PopupMenuItem::new(label)
-                            .icon(Icon::new(name))
-                            .on_click(move |_, window, cx| this.update(cx, |this, cx| open(this, window, cx)))
-                    };
                 let menu =
                     session
                         .ws
@@ -267,28 +263,34 @@ impl Desktop {
                                     }),
                             )
                         });
-                let this = this.clone();
                 menu.separator()
                     .when(session.ws.org.admin, |menu| {
-                        menu.item(item("Workspace settings", IconName::Settings2, Self::open_settings))
+                        let open = Self::open_settings;
+                        menu.item(menu_item(&this, "Workspace settings", IconName::Settings2, open))
                     })
-                    .item(item("Connect to Claude", IconName::Plug, |this, _, cx| {
-                        this.open_claude(cx)
+                    .item(menu_item(&this, "Connect to Claude", IconName::Plug, |this, _, cx| {
+                        this.open_claude(cx);
                     }))
-                    .item(item("Import Claude memory", IconName::BrainCircuit, Self::open_import))
-                    .item(item("Delete my account…", IconName::UserX, Self::open_delete_account))
-                    .item(
-                        PopupMenuItem::new("Sign out")
-                            .icon(Icon::new(IconName::LogOut))
-                            .on_click(move |_, window, cx| this.update(cx, |this, cx| this.sign_out(window, cx))),
-                    )
+                    .item(menu_item(
+                        &this,
+                        "Import Claude memory",
+                        IconName::BrainCircuit,
+                        Self::open_import,
+                    ))
+                    .item(menu_item(
+                        &this,
+                        "Delete my account…",
+                        IconName::UserX,
+                        Self::open_delete_account,
+                    ))
+                    .item(menu_item(&this, "Sign out", IconName::LogOut, Self::sign_out))
             })
     }
 
     pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = palette(cx);
         let session = self.session.as_ref();
-        let writable = session.is_some_and(|s| s.ws.teams.iter().any(|(t, _)| s.may_write(&t.id)));
+        let writable = session.is_some_and(|s| s.writable_teams().next().is_some());
         let admin = session.is_some_and(|s| s.ws.org.admin);
         let no_teams = session.is_some_and(|s| s.ws.teams.is_empty());
         v_flex()
@@ -318,7 +320,7 @@ impl Desktop {
                         self.nav_row(IconName::Search, "Search", false, cx, |this, window, cx| {
                             this.open_palette(window, cx);
                         })
-                        .child(div().text_size(px(12.)).text_color(colors.ink_3).child("⌘F")),
+                        .child(hint("⌘F", cx)),
                     )
                     .child(self.nav_row(
                         IconName::House,

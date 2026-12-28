@@ -7,11 +7,12 @@ use markdown_editor::{BlockEditor, EditorToolbar};
 use nanace_core::validate::is_protected_title;
 
 use crate::api::LinkedPage;
-use crate::ui::{icon, palette, relative_time, team_icon};
-use crate::{Desktop, Status, crumb, icon_button, wiki};
+use crate::ui::{crumb, hint, icon, icon_button, one_line, palette, relative_time, team_icon};
+use crate::{Desktop, Status, UNTITLED, wiki};
 
 /// Text lines up with the editor's, which leaves room for block handles.
 const GUTTER: f32 = 54.;
+const TEXT_WIDTH: f32 = 816.;
 
 impl Desktop {
     fn render_connections(
@@ -36,13 +37,8 @@ impl Desktop {
                     .rounded(px(6.))
                     .hover(|s| s.bg(colors.hover))
                     .child(icon(IconName::FileText, 14., colors.ink_3))
-                    .child(div().flex_1().min_w_0().truncate().child(page.title.clone()))
-                    .children(page.score.map(|score| {
-                        div()
-                            .text_size(px(12.))
-                            .text_color(colors.ink_3)
-                            .child(format!("{:.0}%", score * 100.))
-                    }))
+                    .child(one_line(page.title.clone()).flex_1())
+                    .children(page.score.map(|score| hint(format!("{:.0}%", score * 100.), cx)))
                     .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)))
                     .into_any_element()
             })
@@ -140,7 +136,7 @@ impl Desktop {
         let team = session.and_then(|s| s.team(&page.team_id));
         let title = self.title.read(cx).value();
         let title = if title.trim().is_empty() {
-            "Untitled".into()
+            UNTITLED.into()
         } else {
             title
         };
@@ -200,6 +196,18 @@ impl Desktop {
                     })),
             )
             .child(self.page_menu("open-page-menu", id.clone(), deletable, cx));
+        let links = &self.links;
+        let connections = [
+            (
+                IconName::ArrowUpRight,
+                "Backlinks",
+                &links.backlinks,
+                "No pages link here.",
+            ),
+            (IconName::Link2, "Links", &links.outgoing, "No links on this page."),
+            (IconName::Sparkles, "Related", &links.related, "Nothing similar yet."),
+        ]
+        .map(|(name, title, pages, empty)| self.render_connections(name, title, pages, empty, cx));
         let front_matter = wiki::split_front_matter(&page.content).0.trim().to_owned();
         v_flex()
             .size_full()
@@ -208,7 +216,7 @@ impl Desktop {
                 el.child(
                     h_flex()
                         .w_full()
-                        .max_w(px(816.))
+                        .max_w(px(TEXT_WIDTH))
                         .mx_auto()
                         .px_4()
                         .py_2()
@@ -240,7 +248,7 @@ impl Desktop {
                     div()
                         .flex_none()
                         .w_full()
-                        .max_w(px(816.))
+                        .max_w(px(TEXT_WIDTH))
                         .mx_auto()
                         .child(EditorToolbar::new(&self.editor)),
                 )
@@ -255,7 +263,7 @@ impl Desktop {
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(816.))
+                            .max_w(px(TEXT_WIDTH))
                             .mx_auto()
                             .pt(px(if editable { 36. } else { 72. }))
                             .pb(relative(0.3))
@@ -316,27 +324,7 @@ impl Desktop {
                                     .gap_6()
                                     .border_t_1()
                                     .border_color(colors.line)
-                                    .child(self.render_connections(
-                                        IconName::ArrowUpRight,
-                                        "Backlinks",
-                                        &self.links.backlinks,
-                                        "No pages link here.",
-                                        cx,
-                                    ))
-                                    .child(self.render_connections(
-                                        IconName::Link2,
-                                        "Links",
-                                        &self.links.outgoing,
-                                        "No links on this page.",
-                                        cx,
-                                    ))
-                                    .child(self.render_connections(
-                                        IconName::Sparkles,
-                                        "Related",
-                                        &self.links.related,
-                                        "Nothing similar yet.",
-                                        cx,
-                                    )),
+                                    .children(connections),
                             ),
                     ),
             )

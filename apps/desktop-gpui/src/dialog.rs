@@ -12,11 +12,13 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::*;
 
-use crate::api::ApiError;
-use crate::ui::{initial, palette};
-use crate::{Desktop, Session, icon_button};
+use crate::api::Client;
+use crate::p2p::P2p;
+use crate::session::Session;
+use crate::ui::{icon_button, note, overlay};
+use crate::{Desktop, signin};
 
 /// The dialog open over the window, with a view of its own.
 pub struct Modal {
@@ -29,7 +31,8 @@ pub struct Modal {
 
 /// The state every dialog has.
 pub struct Form {
-    pub desktop: WeakEntity<Desktop>,
+    desktop: WeakEntity<Desktop>,
+    pub p2p: Arc<P2p>,
     /// Follows the window's session.
     pub session: Arc<Session>,
     pub error: Option<SharedString>,
@@ -38,15 +41,24 @@ pub struct Form {
 }
 
 impl Form {
-    pub fn new<D: Dialog>(desktop: &Entity<Desktop>, session: Arc<Session>, cx: &mut Context<D>) -> Self {
-        let subscription = cx.observe(desktop, |this, desktop, cx| {
-            if let Some(session) = desktop.read(cx).session.clone() {
-                this.form().session = session;
-            }
-            cx.notify();
-        });
+    pub fn new<D: Dialog>(
+        desktop: &WeakEntity<Desktop>,
+        session: Arc<Session>,
+        p2p: Arc<P2p>,
+        cx: &mut Context<D>,
+    ) -> Self {
+        let subscription = cx.observe(
+            &desktop.upgrade().expect("a dialog is shown by its window"),
+            |this, desktop, cx| {
+                if let Some(session) = desktop.read(cx).session.clone() {
+                    this.form().session = session;
+                }
+                cx.notify();
+            },
+        );
         Self {
-            desktop: desktop.downgrade(),
+            desktop: desktop.clone(),
+            p2p,
             session,
             error: None,
             busy: Rc::default(),
@@ -58,18 +70,26 @@ impl Form {
         self.busy.get()
     }
 
+    /// Changes the window behind the dialog.
+    pub fn window(&self, cx: &mut App, change: impl FnOnce(&mut Desktop, &mut Context<Desktop>)) {
+        self.desktop.update(cx, change).ok();
+    }
+
     /// Reloads the window's teams and pages after a change.
     pub fn refresh(&self, cx: &mut App) {
-        self.desktop.update(cx, |desktop, cx| desktop.refresh(cx)).ok();
+        self.window(cx, |desktop, cx| desktop.refresh(cx));
     }
 
     pub fn close(&self, cx: &mut App) {
-        self.desktop
-            .update(cx, |desktop, cx| {
-                desktop.modal = None;
-                cx.notify();
-            })
-            .ok();
+        self.window(cx, |desktop, cx| {
+            desktop.modal = None;
+            cx.notify();
+        });
+    }
+
+    /// A form for a dialog shown inside this one.
+    pub fn child<D: Dialog>(&self, cx: &mut Context<D>) -> Self {
+        Self::new(&self.desktop, self.session.clone(), self.p2p.clone(), cx)
     }
 
     pub fn render_error(&self, cx: &App) -> Option<Div> {
@@ -81,41 +101,50 @@ pub trait Dialog: Render + Sized {
     fn form(&mut self) -> &mut Form;
 
     /// Loads something with a blocking `work` off the main thread.
-    fn load<T: Send + 'static>(
+    fn load<T: Send + 'static, E: Into<String>>(
         &mut self,
         cx: &mut Context<Self>,
-        work: impl FnOnce(&Session) -> Result<T, ApiError> + Send + 'static,
+        work: impl FnOnce(&Session) -> Result<T, E> + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let session = self.form().session.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { work(&session).map_err(|err| err.to_string()) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(value) => done(this, value, cx),
-                    Err(err) => this.form().error = Some(err.into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let task = self.form().session.run(cx, work);
+        finish(cx, None, task, done);
     }
 
     /// Changes something: one at a time, and the dialog stays open meanwhile.
-    fn run<T: Send + 'static>(
+    fn run<T: Send + 'static, E: Into<String>>(
         &mut self,
         cx: &mut Context<Self>,
-        work: impl FnOnce(&Session) -> Result<T, ApiError> + Send + 'static,
+        work: impl FnOnce(&Session) -> Result<T, E> + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
+        if !self.form().busy() {
+            let task = self.form().session.run(cx, work);
+            self.run_task(cx, task, done);
+        }
+    }
+
+    /// Like `run`, with a fresh interactive session: the user confirms the
+    /// change by signing in again.
+    fn run_confirmed<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Session, &Client) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        if self.form().busy() {
+            return;
+        }
         let session = self.form().session.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { work(&session).map_err(|err| err.to_string()) });
+        let task = cx.spawn(async move |_, cx| {
+            // Checked before the user is sent to the browser.
+            session.client.writable()?;
+            let server = session.client.server().to_owned();
+            let fresh = signin::interactive(server, session.ws.email.clone(), cx).await?;
+            cx.background_executor()
+                .spawn(async move { work(&session, &fresh) })
+                .await
+        });
         self.run_task(cx, task, done);
     }
 
@@ -131,20 +160,32 @@ pub trait Dialog: Render + Sized {
         self.form().error = None;
         cx.notify();
         let busy = self.form().busy.clone();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            busy.set(false);
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(value) => done(this, value, cx),
-                    Err(err) => this.form().error = Some(err.into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        finish(cx, Some(busy), task, done);
     }
+}
+
+/// Hands the result of `task` to the dialog, or shows its error.
+fn finish<D: Dialog, T: 'static>(
+    cx: &mut Context<D>,
+    busy: Option<Rc<Cell<bool>>>,
+    task: Task<Result<T, String>>,
+    done: impl FnOnce(&mut D, T, &mut Context<D>) + 'static,
+) {
+    cx.spawn(async move |this, cx| {
+        let result = task.await;
+        if let Some(busy) = busy {
+            busy.set(false);
+        }
+        this.update(cx, |this, cx| {
+            match result {
+                Ok(value) => done(this, value, cx),
+                Err(err) => this.form().error = Some(err.into()),
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
 }
 
 impl Desktop {
@@ -158,9 +199,9 @@ impl Desktop {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let desktop = cx.entity();
+        let (desktop, p2p) = (cx.weak_entity(), self.p2p.clone());
         let view = cx.new(|cx| {
-            let form = Form::new(&desktop, session, cx);
+            let form = Form::new(&desktop, session, p2p, cx);
             build(form, cx)
         });
         self.palette = None;
@@ -181,90 +222,57 @@ impl Desktop {
 
     pub fn render_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
-        let close = cx.listener(|this, _: &(), _, cx| {
-            this.close_modal();
-            cx.notify();
-        });
-        Some(frame(modal.title.clone(), modal.width, modal.view.clone(), close, cx))
+        let content = modal.view.clone();
+        Some(frame(modal.title.clone(), modal.width, content, Self::close_modal, cx))
     }
 }
 
-/// A titled box over a dimmed window; a click outside closes it.
+/// A titled box over the window, which `close` takes away.
 pub fn frame(
-    title: SharedString,
+    title: impl Into<SharedString>,
     width: f32,
     content: impl IntoElement,
-    close: impl Fn(&(), &mut Window, &mut App) + 'static,
-    cx: &App,
+    close: fn(&mut Desktop),
+    cx: &mut Context<Desktop>,
 ) -> AnyElement {
-    let colors = palette(cx);
-    let close = Rc::new(close);
-    let outside = close.clone();
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(black().opacity(0.4))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| outside(&(), window, cx))
+    let title = title.into();
+    let panel = v_flex()
+        .mt(px(72.))
+        .w(px(width))
+        .px_5()
+        .pt_4()
+        .pb_5()
+        .gap_2()
+        .text_size(px(14.))
         .child(
-            v_flex()
-                .mx_auto()
-                .mt(px(72.))
-                .w(px(width))
-                .px_5()
-                .pt_4()
-                .pb_5()
-                .gap_2()
-                .rounded(px(12.))
-                .bg(colors.popover)
-                .border_1()
-                .border_color(colors.line)
-                .shadow_xl()
-                .text_size(px(14.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            h_flex()
+                .justify_between()
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title.clone()),
-                        )
-                        .child(
-                            icon_button(SharedString::from(format!("close-{title}")), IconName::X)
-                                .on_click(move |_, window, cx| close(&(), window, cx)),
-                        ),
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone()),
                 )
-                .child(content),
+                .child(
+                    icon_button(SharedString::from(format!("close-{title}")), IconName::X).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            close(this);
+                            cx.notify();
+                        },
+                    )),
+                ),
         )
-        .into_any_element()
+        .child(content);
+    let outside = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+        close(this);
+        cx.notify();
+    });
+    overlay(panel, outside, cx).into_any_element()
 }
 
-/// A coloured line of text, for errors and results.
-pub fn note(text: impl Into<SharedString>, error: bool, cx: &App) -> Div {
-    let colors = palette(cx);
-    div()
-        .px_3()
-        .py_2()
-        .rounded(px(6.))
-        .text_size(px(13.))
-        .map(|el| {
-            if error {
-                el.bg(colors.danger.opacity(0.1)).text_color(colors.danger)
-            } else {
-                el.bg(colors.chip).text_color(colors.ink_2)
-            }
-        })
-        .child(text.into())
-}
-
-/// Small grey text under a control.
-pub fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .text_size(px(12.))
-        .text_color(palette(cx).ink_3)
-        .child(text.into())
+/// The buttons at the bottom of a dialog.
+pub fn footer() -> Div {
+    h_flex().justify_end().gap_2()
 }
 
 /// Picks one of `options`. `pick` gets the index.
@@ -296,27 +304,4 @@ pub fn choice(
             })
         })
         .into_any_element()
-}
-
-/// The first letter of a person's name in a circle.
-pub fn avatar(name: &str, cx: &App) -> Div {
-    h_flex()
-        .flex_none()
-        .size(px(28.))
-        .justify_center()
-        .rounded_full()
-        .bg(palette(cx).active)
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .child(initial(name))
-}
-
-/// A line of a list with a grey second line under its name.
-pub fn two_lines(first: impl Into<SharedString>, second: impl Into<SharedString>, cx: &App) -> Div {
-    let second = second.into();
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .child(div().truncate().child(first.into()))
-        .when(!second.is_empty(), |el| el.child(hint(second, cx).truncate()))
 }

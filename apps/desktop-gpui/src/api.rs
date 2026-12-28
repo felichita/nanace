@@ -7,6 +7,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 const PAGE_SIZE: usize = 200;
+pub const READ_ONLY: &str = "This window only reads your data; sign out and sign in here to change things";
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -27,6 +28,13 @@ impl std::fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+/// The window shows errors as text.
+impl From<ApiError> for String {
+    fn from(err: ApiError) -> Self {
+        err.to_string()
+    }
+}
 
 #[derive(Deserialize)]
 struct Me {
@@ -99,12 +107,17 @@ pub struct Member {
     pub role: String,
 }
 
+impl Member {
+    pub fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.email)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct OrgMember {
-    pub user_id: String,
-    pub email: String,
-    pub display_name: Option<String>,
-    pub role: String,
+    #[serde(flatten)]
+    pub person: Member,
+    /// Names of their teams.
     pub teams: Vec<String>,
 }
 
@@ -215,7 +228,7 @@ impl Client {
             .new_agent();
         Self {
             agent,
-            server: server.trim().trim_end_matches('/').to_owned(),
+            server: server_url(server).to_owned(),
             token,
             readonly,
             temporary: false,
@@ -241,19 +254,19 @@ impl Client {
             access_token: String,
         }
         let mut client = Self::new(server, String::new(), false);
-        client.token = read::<Login>(client.agent.post(client.url(path)).send_json(body))?.access_token;
+        let resp = check(client.agent.post(client.url(path)).send_json(body))?;
+        client.token = read::<Login>(resp)?.access_token;
         Ok(client)
     }
 
     /// Whether the server has Google sign-in configured.
     pub fn google_enabled(server: &str) -> Result<bool, ApiError> {
         let client = Self::new(server, String::new(), true);
-        let resp = client
-            .agent
-            .get(client.url("/auth/google/login"))
-            .call()
-            .map_err(|err| ApiError::Transport(format!("cannot reach the server: {err}")))?;
-        Ok(resp.status().as_u16() != 404)
+        match check(client.agent.get(client.url("/auth/google/login")).call()) {
+            Err(ApiError::Status(404, _)) => Ok(false),
+            Err(err @ ApiError::Transport(_)) => Err(err),
+            _ => Ok(true),
+        }
     }
 
     /// Trades an interactive session for a write token of this window, valid
@@ -275,7 +288,7 @@ impl Client {
     /// Uses the installed desktop app's sign-in for `server`, read-only. The
     /// OS may ask the user to allow it. The entry is never changed.
     pub fn saved_session(server: &str) -> Result<Self, ApiError> {
-        let server = server.trim().trim_end_matches('/');
+        let server = server_url(server);
         let token = keyring::Entry::new("dev.nanace.desktop", server)
             .and_then(|entry| entry.get_password())
             .map_err(|err| ApiError::Transport(format!("no saved sign-in available: {err}")))?;
@@ -294,9 +307,8 @@ impl Client {
         struct Created {
             token: String,
         }
-        self.writable()?;
         let body = json!({ "name": name, "scope": scope, "expires_in_days": days });
-        Ok(self.post::<Created>("/me/tokens", body)?.token)
+        Ok(self.write::<Created>("POST", "/me/tokens", Some(body))?.token)
     }
 
     /// Revokes every active token named `name`, with copies that were rotated
@@ -308,10 +320,9 @@ impl Client {
             name: String,
             revoked_at: Option<String>,
         }
-        self.writable()?;
         for token in self.get::<Vec<Token>>("/me/tokens")? {
             if token.name == name && token.revoked_at.is_none() {
-                self.remove(&format!("/me/tokens/{}", token.id))?;
+                self.change("DELETE", &format!("/me/tokens/{}", token.id), None)?;
             }
         }
         Ok(())
@@ -320,7 +331,7 @@ impl Client {
     /// Revokes `token` with itself, as well as it can.
     pub fn revoke_token(&self, token: &str) {
         let other = Self::new(&self.server, token.to_owned(), false);
-        let _ = other.remove("/me/tokens/current");
+        let _ = other.change("DELETE", "/me/tokens/current", None);
     }
 
     /// Replaces `token`. `None` means it is no longer valid.
@@ -330,7 +341,7 @@ impl Client {
             token: String,
         }
         let other = Self::new(&self.server, token.to_owned(), false);
-        match other.post::<Rotated>("/me/tokens/current/rotate", Value::Null) {
+        match other.write::<Rotated>("POST", "/me/tokens/current/rotate", None) {
             Ok(rotated) => Ok(Some(rotated.token)),
             Err(ApiError::Status(401 | 409, _)) => Ok(None),
             Err(err) => Err(err),
@@ -352,34 +363,49 @@ impl Client {
         format!("{}/api/v1{path}", self.server)
     }
 
-    fn bearer(&self) -> String {
-        format!("Bearer {}", self.token)
+    /// One request as the user. Only `get`, `write`, `change` and `search`
+    /// call it, so no change can skip the check for a read-only window.
+    fn send(&self, method: &str, path: &str, body: Option<Value>) -> Result<Response, ApiError> {
+        let (url, bearer) = (self.url(path), format!("Bearer {}", self.token));
+        check(match (method, body) {
+            ("GET", _) => self.agent.get(url).header("Authorization", bearer).call(),
+            ("DELETE", None) => self.agent.delete(url).header("Authorization", bearer).call(),
+            (_, body) => {
+                let request = match method {
+                    "DELETE" => self.agent.delete(url).force_send_body(),
+                    "PATCH" => self.agent.patch(url),
+                    "PUT" => self.agent.put(url),
+                    _ => self.agent.post(url),
+                }
+                .header("Authorization", bearer);
+                match body {
+                    Some(body) => request.send_json(body),
+                    None => request.send_empty(),
+                }
+            }
+        })
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        read(
-            self.agent
-                .get(self.url(path))
-                .header("Authorization", self.bearer())
-                .call(),
-        )
+        read(self.send("GET", path, None)?)
     }
 
-    fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T, ApiError> {
-        read(
-            self.agent
-                .post(self.url(path))
-                .header("Authorization", self.bearer())
-                .send_json(body),
-        )
+    /// A change that answers with what it made of the thing.
+    fn write<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<Value>) -> Result<T, ApiError> {
+        self.writable()?;
+        read(self.send(method, path, body)?)
+    }
+
+    /// A change whose answer carries nothing of interest.
+    fn change(&self, method: &str, path: &str, body: Option<Value>) -> Result<(), ApiError> {
+        self.writable()?;
+        self.send(method, path, body).map(|_| ())
     }
 
     /// Every call that changes something goes through this first.
     pub fn writable(&self) -> Result<(), ApiError> {
         if self.readonly {
-            return Err(ApiError::Transport(
-                "this window only reads your data; sign out and sign in here to change things".into(),
-            ));
+            return Err(ApiError::Transport(READ_ONLY.into()));
         }
         Ok(())
     }
@@ -453,7 +479,8 @@ impl Client {
     }
 
     pub fn search(&self, org: &str, query: &str) -> Result<Vec<SearchHit>, ApiError> {
-        self.post(&format!("/orgs/{org}/search"), json!({ "query": query, "limit": 8 }))
+        let body = json!({ "query": query, "limit": 8 });
+        read(self.send("POST", &format!("/orgs/{org}/search"), Some(body))?)
     }
 
     pub fn trash(&self, org: &str) -> Result<Vec<TrashItem>, ApiError> {
@@ -461,11 +488,8 @@ impl Client {
     }
 
     pub fn create(&self, org: &str, team: &str, title: &str, content: &str, tags: &[String]) -> Result<Page, ApiError> {
-        self.writable()?;
-        self.post(
-            &format!("/orgs/{org}/teams/{team}/contexts"),
-            json!({ "title": title, "content": content, "tags": tags }),
-        )
+        let body = json!({ "title": title, "content": content, "tags": tags });
+        self.write("POST", &format!("/orgs/{org}/teams/{team}/contexts"), Some(body))
     }
 
     pub fn members(&self, org: &str, team: &str) -> Result<Vec<Member>, ApiError> {
@@ -495,9 +519,9 @@ impl Client {
         self.change("DELETE", &format!("/orgs/{org}/members/{user}"), None)
     }
 
-    pub fn create_team(&self, org: &str, slug: &str, name: &str) -> Result<Team, ApiError> {
-        self.writable()?;
-        self.post(&format!("/orgs/{org}/teams"), json!({ "slug": slug, "name": name }))
+    pub fn create_team(&self, org: &str, slug: &str, name: &str) -> Result<(), ApiError> {
+        let body = json!({ "slug": slug, "name": name });
+        self.change("POST", &format!("/orgs/{org}/teams"), Some(body))
     }
 
     pub fn rename_org(&self, org: &str, name: &str) -> Result<(), ApiError> {
@@ -539,70 +563,33 @@ impl Client {
         Ok(self.get::<Config>("/p2p/config")?.bootstrap)
     }
 
-    /// A change whose answer carries nothing of interest.
-    fn change(&self, method: &str, path: &str, body: Option<Value>) -> Result<(), ApiError> {
-        self.writable()?;
-        let (url, bearer) = (self.url(path), self.bearer());
-        let body = body.unwrap_or(Value::Null);
-        check(match method {
-            "PUT" => self.agent.put(url).header("Authorization", bearer).send_json(body),
-            "PATCH" => self.agent.patch(url).header("Authorization", bearer).send_json(body),
-            _ if body.is_null() => self.agent.delete(url).header("Authorization", bearer).call(),
-            _ => self
-                .agent
-                .delete(url)
-                .header("Authorization", bearer)
-                .force_send_body()
-                .send_json(body),
-        })
-        .map(|_| ())
-    }
-
     /// Moves a page to the trash.
     pub fn delete(&self, org: &str, id: &str) -> Result<(), ApiError> {
-        self.writable()?;
-        self.remove(&format!("/orgs/{org}/contexts/{id}"))
+        self.change("DELETE", &format!("/orgs/{org}/contexts/{id}"), None)
     }
 
     pub fn restore(&self, org: &str, id: &str) -> Result<Page, ApiError> {
-        self.writable()?;
-        self.post(&format!("/orgs/{org}/trash/{id}/restore"), Value::Null)
+        self.write("POST", &format!("/orgs/{org}/trash/{id}/restore"), None)
     }
 
     /// Deletes a page in the trash for good.
     pub fn purge(&self, org: &str, id: &str) -> Result<(), ApiError> {
-        self.writable()?;
-        self.remove(&format!("/orgs/{org}/trash/{id}"))
-    }
-
-    fn remove(&self, path: &str) -> Result<(), ApiError> {
-        check(
-            self.agent
-                .delete(self.url(path))
-                .header("Authorization", self.bearer())
-                .call(),
-        )
-        .map(|_| ())
+        self.change("DELETE", &format!("/orgs/{org}/trash/{id}"), None)
     }
 
     /// Saves an edit of `base`, unless the page changed on the server since.
     pub fn save(&self, org: &str, base: &Page, edit: &Edit) -> Result<Page, ApiError> {
-        self.writable()?;
-        read(
-            self.agent
-                .put(self.url(&format!("/orgs/{org}/contexts/{}", base.id)))
-                .header("Authorization", self.bearer())
-                .send_json(json!({
-                    "title": edit.title,
-                    "content": edit.content,
-                    "tags": edit.tags,
-                    "base_updated_at": base.updated_at,
-                })),
-        )
-        .map_err(|err| match err {
-            ApiError::Status(409, _) => ApiError::Conflict,
-            err => err,
-        })
+        let body = json!({
+            "title": edit.title,
+            "content": edit.content,
+            "tags": edit.tags,
+            "base_updated_at": base.updated_at,
+        });
+        self.write("PUT", &format!("/orgs/{org}/contexts/{}", base.id), Some(body))
+            .map_err(|err| match err {
+                ApiError::Status(409, _) => ApiError::Conflict,
+                err => err,
+            })
     }
 }
 
@@ -611,6 +598,11 @@ pub struct Edit {
     pub title: String,
     pub content: String,
     pub tags: Vec<String>,
+}
+
+/// `server` without what people add around an address.
+pub fn server_url(server: &str) -> &str {
+    server.trim().trim_end_matches('/')
 }
 
 type Response = ureq::http::Response<ureq::Body>;
@@ -626,9 +618,8 @@ fn check(resp: Result<Response, ureq::Error>) -> Result<Response, ApiError> {
     Ok(resp)
 }
 
-fn read<T: DeserializeOwned>(resp: Result<Response, ureq::Error>) -> Result<T, ApiError> {
-    check(resp)?
-        .body_mut()
+fn read<T: DeserializeOwned>(mut resp: Response) -> Result<T, ApiError> {
+    resp.body_mut()
         .read_json()
         .map_err(|err| ApiError::Transport(format!("unexpected response: {err}")))
 }

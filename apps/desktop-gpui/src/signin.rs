@@ -8,7 +8,7 @@ use gpui_kit::AsyncApp;
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 
-use crate::api::Client;
+use crate::api::{Client, server_url};
 use crate::runtime;
 
 /// Receives the login code; shared with the Tauri app.
@@ -30,18 +30,17 @@ pub async fn interactive(server: String, email: String, cx: &mut AsyncApp) -> Re
         let server = server.clone();
         async move { Client::google_enabled(&server) }
     });
-    if has_google.await.map_err(|err| err.to_string())? {
+    if has_google.await? {
         google(server, cx).await
     } else {
         cx.background_executor()
-            .spawn(async move { Client::dev_login(&server, &email) })
+            .spawn(async move { Client::dev_login(&server, &email).map_err(String::from) })
             .await
-            .map_err(|err| err.to_string())
     }
 }
 
 pub async fn google(server: String, cx: &mut AsyncApp) -> Result<Client, String> {
-    let server = server.trim().trim_end_matches('/').to_owned();
+    let server = server_url(&server).to_owned();
     let listener = runtime()
         .block_on(TcpListener::bind(("127.0.0.1", 0)))
         .map_err(|err| format!("failed to start the sign-in listener: {err}"))?;
@@ -61,7 +60,7 @@ pub async fn google(server: String, cx: &mut AsyncApp) -> Result<Client, String>
         .background_executor()
         .spawn(async move {
             let code = runtime().block_on(loopback::receive_code(listener, TIMEOUT))?;
-            Client::exchange(&server, &code, &verifier).map_err(|err| err.to_string())
+            Ok(Client::exchange(&server, &code, &verifier)?)
         })
         .await;
     cx.update(|cx| cx.activate(true));

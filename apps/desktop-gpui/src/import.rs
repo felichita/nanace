@@ -21,10 +21,11 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use regex::{Captures, Regex};
 
 use crate::api::{ApiError, Edit, Page};
-use crate::dialog::{Dialog, Form, choice, hint, note};
+use crate::connect;
+use crate::dialog::{Dialog, Form, choice, footer};
 use crate::memory::{self, MemoryProject};
-use crate::ui::{icon, palette};
-use crate::{Session, connect, icon_button};
+use crate::session::Session;
+use crate::ui::{hint, icon, icon_button, note, one_line, palette};
 
 const TAG: &str = "claude-memory";
 const MAX_TITLE: usize = 200;
@@ -323,19 +324,15 @@ impl ImportDialog {
         };
         this.load(
             cx,
-            |_| memory::scan(&connect::home()).map_err(ApiError::Transport),
+            |_| memory::scan(&connect::home()),
             |this, projects, _| this.projects = Some(Arc::new(projects)),
         );
         this
     }
 
     fn teams(&self) -> Vec<(String, SharedString)> {
-        let session = &self.form.session;
-        let teams = session.ws.teams.iter().map(|(team, _)| team);
-        teams
-            .filter(|t| session.may_write(&t.id))
-            .map(|t| (t.id.clone(), t.name.clone().into()))
-            .collect()
+        let teams = self.form.session.writable_teams();
+        teams.map(|t| (t.id.clone(), t.name.clone().into())).collect()
     }
 
     fn import(&mut self, cx: &mut Context<Self>) {
@@ -350,14 +347,14 @@ impl ImportDialog {
         self.progress = Some((0, notes.len()));
         let task = cx.spawn(async move |this, cx| {
             let background = cx.background_executor().clone();
-            let known = background.spawn({
-                let (session, team, notes) = (session.clone(), team.clone(), notes.clone());
-                async move {
-                    session.client.writable()?;
-                    existing(&session, &team, &notes)
-                }
+            let look = cx.update(|cx| {
+                let (team, notes) = (team.clone(), notes.clone());
+                session.run(cx, move |s| {
+                    s.client.writable()?;
+                    existing(s, &team, &notes)
+                })
             });
-            let mut known = known.await.map_err(|err| err.to_string())?;
+            let mut known = look.await?;
             let mut summary = Summary::default();
             for ix in 0..notes.len() {
                 let (session, team, notes) = (session.clone(), team.clone(), notes.clone());
@@ -405,7 +402,7 @@ impl ImportDialog {
                         .text_size(px(13.))
                         .text_color(colors.ink_2)
                         .child(icon(IconName::FileText, 13., colors.ink_3))
-                        .child(div().min_w_0().truncate().child(note.title))
+                        .child(one_line(note.title))
                 })
                 .collect()
         } else {
@@ -549,9 +546,7 @@ impl Render for ImportDialog {
             .children(self.form.render_error(cx))
             .children(self.summary.as_ref().map(|s| note(s.text(), !s.failed.is_empty(), cx)))
             .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
+                footer()
                     .children(
                         self.progress
                             .filter(|_| busy)

@@ -12,10 +12,10 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::Value;
 
 use crate::api::{AuditEntry, Team};
-use crate::dialog::{Dialog, Form, hint};
+use crate::connect;
+use crate::dialog::{Dialog, Form, footer};
 use crate::members::{OrgMembers, TeamMembers};
-use crate::ui::{icon, palette, relative_time, team_icon};
-use crate::{connect, signin};
+use crate::ui::{hint, icon, one_line, palette, relative_time, selectable, team_icon};
 
 const AUDIT_PAGE: usize = 100;
 
@@ -90,11 +90,10 @@ impl SettingsDialog {
         let confirm = cx.new(|cx| InputState::new(window, cx).placeholder(org.slug));
         let new_team = cx.new(|cx| InputState::new(window, cx).placeholder("New teamspace"));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by action or person"));
-        let mut subscriptions: Vec<Subscription> = [&name, &confirm, &filter]
+        let mut subscriptions: Vec<Subscription> = [&name, &confirm, &filter, &new_team]
             .into_iter()
             .map(|input| cx.observe(input, |_, _, cx| cx.notify()))
             .collect();
-        subscriptions.push(cx.observe(&new_team, |_, _, cx| cx.notify()));
         subscriptions.push(
             cx.subscribe_in(&new_team, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -117,26 +116,13 @@ impl SettingsDialog {
     }
 
     fn show_team(&mut self, team: Team, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(desktop) = self.form.desktop.upgrade() else {
-            return;
-        };
-        let (id, session) = (team.id.clone(), self.form.session.clone());
-        let view = cx.new(|cx| {
-            let form = Form::new(&desktop, session, cx);
-            TeamMembers::new(form, team, window, cx)
-        });
+        let id = team.id.clone();
+        let view = cx.new(|cx| TeamMembers::new(self.form.child(cx), team, window, cx));
         self.show(Section::Team(id, view), cx);
     }
 
     fn show_members(&mut self, cx: &mut Context<Self>) {
-        let Some(desktop) = self.form.desktop.upgrade() else {
-            return;
-        };
-        let session = self.form.session.clone();
-        let view = cx.new(|cx| {
-            let form = Form::new(&desktop, session, cx);
-            OrgMembers::new(form, cx)
-        });
+        let view = cx.new(|cx| OrgMembers::new(self.form.child(cx), cx));
         self.show(Section::Members(view), cx);
     }
 
@@ -181,7 +167,7 @@ impl SettingsDialog {
             cx,
             move |s| s.client.delete_org(s.org(), &confirm),
             |this, (), cx| {
-                this.form.desktop.update(cx, |desktop, cx| desktop.org_deleted(cx)).ok();
+                this.form.window(cx, |desktop, cx| desktop.org_deleted(cx));
             },
         );
     }
@@ -195,7 +181,7 @@ impl SettingsDialog {
         self.run(
             cx,
             move |s| s.client.create_team(s.org(), &slugify(&name), &name),
-            |this, _, cx| this.form.refresh(cx),
+            |this, (), cx| this.form.refresh(cx),
         );
     }
 
@@ -338,14 +324,8 @@ impl Render for SettingsDialog {
         let colors = palette(cx);
         let session = self.form.session.clone();
         let row = |id: SharedString, active: bool| {
-            h_flex()
-                .id(id)
-                .h(px(32.))
-                .px_2()
-                .gap_2()
-                .rounded(px(6.))
-                .when(active, |el| el.bg(colors.active))
-                .when(!active, |el| el.hover(|s| s.bg(colors.hover)))
+            let row = h_flex().id(id).h(px(32.)).px_2().gap_2().rounded(px(6.));
+            selectable(row, active, cx)
         };
         let teams: Vec<AnyElement> = session
             .ws
@@ -356,7 +336,7 @@ impl Render for SettingsDialog {
                 let target = team.clone();
                 row(team.id.clone().into(), active)
                     .child(team_icon(&team.id, &team.name, 18.))
-                    .child(div().flex_1().min_w_0().truncate().child(team.name.clone()))
+                    .child(one_line(team.name.clone()).flex_1())
                     .when(team.my_role.is_none(), |el| el.child(hint("not a member", cx)))
                     .on_click(cx.listener(move |this, _, window, cx| this.show_team(target.clone(), window, cx)))
                     .into_any_element()
@@ -451,29 +431,16 @@ impl DeleteAccount {
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
-        let session = self.form.session.clone();
-        let task = cx.spawn(async move |_, cx| {
-            // Checked before the user is sent to the browser.
-            session.client.writable().map_err(|err| err.to_string())?;
-            let server = session.client.server().to_owned();
-            let fresh = signin::interactive(server, session.ws.email.clone(), cx).await?;
-            cx.background_executor()
-                .spawn(async move {
-                    fresh
-                        .delete_account(&session.ws.user_id)
-                        .map_err(|err| err.to_string())?;
-                    // Its tokens are gone, so Claude's entries are dead.
-                    connect::forget(session.client.server());
-                    Ok(())
-                })
-                .await
-        });
-        self.run_task(cx, task, |this, (), cx| {
-            this.form
-                .desktop
-                .update(cx, |desktop, cx| desktop.account_deleted(cx))
-                .ok();
-        });
+        self.run_confirmed(
+            cx,
+            |session, fresh| {
+                fresh.delete_account(&session.ws.user_id)?;
+                // Its tokens are gone, so Claude's entries are dead.
+                connect::forget(session.client.server());
+                Ok(())
+            },
+            |this, (), cx| this.form.window(cx, |desktop, cx| desktop.account_deleted(cx)),
+        );
     }
 }
 
@@ -503,9 +470,7 @@ impl Render for DeleteAccount {
             .child(Input::new(&self.confirm))
             .children(self.form.render_error(cx))
             .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
+                footer()
                     .when(busy, |el| el.child(hint("Confirm your sign-in…", cx).mr_auto()))
                     .child(
                         Button::new("cancel")

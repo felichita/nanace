@@ -4,8 +4,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::ui::{icon, palette, relative_time, team_icon};
-use crate::{Desktop, crumb};
+use crate::Desktop;
+use crate::ui::{crumb, icon, palette, relative_time, team_icon};
 
 const RECENT: usize = 12;
 

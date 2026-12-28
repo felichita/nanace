@@ -2,8 +2,14 @@
 //! `ui.tsx` of the Tauri app.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Theme, ThemeMode, h_flex};
-use gpui_kit::*;
+use gpui_kit::component::{
+    Icon, Sizable as _, Theme, ThemeMode,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
 use jiff::Timestamp;
 
 /// The palette of the Tauri app.
@@ -122,6 +128,123 @@ pub fn team_icon(id: &str, name: &str, size: f32) -> Div {
         .line_height(px(size))
         .font_weight(FontWeight::SEMIBOLD)
         .child(initial(name))
+}
+
+/// Text on one line, cut with an ellipsis where the room ends.
+pub fn one_line(text: impl Into<SharedString>) -> Div {
+    div().min_w_0().truncate().child(text.into())
+}
+
+/// A coloured line of text, for errors and results.
+pub fn note(text: impl Into<SharedString>, error: bool, cx: &App) -> Div {
+    let colors = palette(cx);
+    div()
+        .px_3()
+        .py_2()
+        .rounded(px(6.))
+        .text_size(px(13.))
+        .map(|el| {
+            if error {
+                el.bg(colors.danger.opacity(0.1)).text_color(colors.danger)
+            } else {
+                el.bg(colors.chip).text_color(colors.ink_2)
+            }
+        })
+        .child(text.into())
+}
+
+/// Small grey text under a control.
+pub fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(palette(cx).ink_3)
+        .child(text.into())
+}
+
+/// The first letter of a person's name in a circle.
+pub fn avatar(name: &str, cx: &App) -> Div {
+    h_flex()
+        .flex_none()
+        .size(px(28.))
+        .justify_center()
+        .rounded_full()
+        .bg(palette(cx).active)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(initial(name))
+}
+
+/// A line of a list with a grey second line under its name.
+pub fn two_lines(first: impl Into<SharedString>, second: impl Into<SharedString>, cx: &App) -> Div {
+    let second = second.into();
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(one_line(first))
+        .when(!second.is_empty(), |el| el.child(hint(second, cx).truncate()))
+}
+
+/// Highlights the open line of a list, and others under the pointer.
+pub fn selectable<E: InteractiveElement + Styled>(el: E, active: bool, cx: &App) -> E {
+    let colors = palette(cx);
+    if active {
+        el.bg(colors.active)
+    } else {
+        el.hover(|s| s.bg(colors.hover))
+    }
+}
+
+/// `panel` as a box over the dimmed window; a click outside calls `close`.
+pub fn overlay(panel: Div, close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static, cx: &App) -> Div {
+    let colors = palette(cx);
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(black().opacity(0.4))
+        .on_mouse_down(MouseButton::Left, close)
+        .child(
+            panel
+                .mx_auto()
+                .rounded(px(12.))
+                .bg(colors.popover)
+                .border_1()
+                .border_color(colors.line)
+                .shadow_xl()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+        )
+}
+
+/// A field that filters or searches, without a frame of its own.
+pub fn search_field(input: &Entity<InputState>, icon_size: f32, cx: &App) -> Div {
+    h_flex()
+        .gap_2()
+        .child(icon(IconName::Search, icon_size, palette(cx).ink_3))
+        .child(div().flex_1().child(Input::new(input).appearance(false)))
+}
+
+/// Lets the user move the window by an empty part of `el`.
+pub fn drag_area(el: Div) -> Div {
+    el.on_mouse_down(MouseButton::Left, |event, window, _| {
+        if event.click_count == 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+    })
+}
+
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Button {
+    Button::new(id).ghost().small().icon(Icon::new(icon))
+}
+
+pub fn crumb(icon: IconName, label: impl Into<SharedString>, cx: &App) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap_1p5()
+        .px_1p5()
+        .child(self::icon(icon, 14., palette(cx).ink_2))
+        .child(one_line(label))
 }
 
 pub fn icon(name: IconName, size: f32, color: Hsla) -> Icon {

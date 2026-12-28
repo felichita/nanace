@@ -4,15 +4,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::InputState,
     v_flex,
 };
 use gpui_kit::*;
 
+use crate::Desktop;
 use crate::api::TrashItem;
-use crate::dialog::frame;
-use crate::ui::{icon, palette, relative_time};
-use crate::{Desktop, icon_button};
+use crate::dialog::{footer, frame};
+use crate::ui::{hint, icon, icon_button, palette, relative_time, search_field, two_lines};
 
 pub struct Trash {
     filter: Entity<InputState>,
@@ -33,27 +33,22 @@ impl Desktop {
             confirm: None,
             _subscription: subscription,
         });
-        self.load_trash(cx);
+        self.load_trash(window, cx);
         cx.notify();
     }
 
-    fn load_trash(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        let request = cx
-            .background_executor()
-            .spawn(async move { session.client.trash(session.org()) });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            this.update(cx, |this, cx| {
+    fn load_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(
+            window,
+            cx,
+            |s| s.client.trash(s.org()),
+            |this, result, _, cx| {
                 if let Some(trash) = &mut this.trash {
-                    trash.items = Some(result.map_err(|err| err.to_string().into()));
+                    trash.items = Some(result.map_err(Into::into));
                     cx.notify();
                 }
-            })
-            .ok();
-        })
+            },
+        )
         .detach();
     }
 
@@ -64,10 +59,7 @@ impl Desktop {
         }
     }
 
-    fn purge(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+    fn purge(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(trash) = &mut self.trash {
             trash.confirm = None;
         }
@@ -76,19 +68,17 @@ impl Desktop {
         }
         // Its "Undo" may be about this page.
         self.toast = None;
-        let request = cx
-            .background_executor()
-            .spawn(async move { session.client.purge(session.org(), &id) });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            this.update(cx, |this, cx| {
+        self.request(
+            window,
+            cx,
+            move |s| s.client.purge(s.org(), &id),
+            |this, result, window, cx| {
                 if let Err(err) = result {
                     this.show_toast(format!("Could not delete: {err}"), None, cx);
                 }
-                this.load_trash(cx);
-            })
-            .ok();
-        })
+                this.load_trash(window, cx);
+            },
+        )
         .detach();
     }
 
@@ -116,7 +106,12 @@ impl Desktop {
                     .enumerate()
                     .map(|(ix, item)| {
                         let (id, asked) = (item.id.clone(), item.clone());
-                        let team = session.team(&item.team_id).map(|t| t.name.clone()).unwrap_or_default();
+                        let about = format!(
+                            "{} · deleted {} by {}",
+                            session.team_name(&item.team_id),
+                            relative_time(&item.deleted_at),
+                            item.deleted_by_email
+                        );
                         h_flex()
                             .h(px(44.))
                             .flex_none()
@@ -125,19 +120,7 @@ impl Desktop {
                             .rounded(px(6.))
                             .hover(|s| s.bg(colors.hover))
                             .child(icon(IconName::FileText, 16., colors.ink_3))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().truncate().child(item.title.clone()))
-                                    .child(div().truncate().text_size(px(12.)).text_color(colors.ink_3).child(
-                                        format!(
-                                            "{team} · deleted {} by {}",
-                                            relative_time(&item.deleted_at),
-                                            item.deleted_by_email
-                                        ),
-                                    )),
-                            )
+                            .child(two_lines(item.title.clone(), about, cx))
                             .child(
                                 icon_button(("restore", ix), IconName::RotateCcw)
                                     .tooltip("Restore")
@@ -174,14 +157,11 @@ impl Desktop {
         };
         let content = v_flex()
             .child(
-                h_flex()
+                search_field(&trash.filter, 14., cx)
                     .mb_3()
                     .px_2()
-                    .gap_2()
                     .rounded(px(6.))
-                    .bg(colors.hover)
-                    .child(icon(IconName::Search, 14., colors.ink_3))
-                    .child(div().flex_1().child(Input::new(&trash.filter).appearance(false))),
+                    .bg(colors.hover),
             )
             .child(
                 v_flex()
@@ -192,55 +172,44 @@ impl Desktop {
                     .children(list),
             )
             .child(
-                div()
-                    .mt_3()
-                    .text_size(px(12.))
-                    .text_color(colors.ink_3)
-                    .child("Pages in Trash are hidden from search, the graph and Claude. Restoring brings back the page with its links."),
+                hint(
+                    "Pages in Trash are hidden from search, the graph and Claude. Restoring brings back the page with its links.",
+                    cx,
+                )
+                .mt_3(),
             );
-        let confirm = trash.confirm.as_ref().map(|item| {
-            let id = item.id.clone();
-            let content = v_flex()
-                .gap_4()
-                .child(div().text_color(colors.ink_2).child(format!(
-                    "“{}” will be permanently deleted. This cannot be undone.",
-                    item.title
-                )))
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
+        let confirm =
+            trash.confirm.as_ref().map(|item| {
+                let id = item.id.clone();
+                let content =
+                    v_flex()
+                        .gap_4()
+                        .child(div().text_color(colors.ink_2).child(format!(
+                            "“{}” will be permanently deleted. This cannot be undone.",
+                            item.title
+                        )))
                         .child(
-                            Button::new("cancel")
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_trash_layer();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("purge")
-                                .danger()
-                                .label("Delete forever")
-                                .on_click(cx.listener(move |this, _, _, cx| this.purge(id.clone(), cx))),
-                        ),
-                );
-            self.trash_frame("Delete forever?", 400., content, cx)
-        });
+                            footer()
+                                .child(
+                                    Button::new("cancel")
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_trash_layer();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(Button::new("purge").danger().label("Delete forever").on_click(
+                                    cx.listener(move |this, _, window, cx| this.purge(id.clone(), window, cx)),
+                                )),
+                        );
+                frame("Delete forever?", 400., content, Self::close_trash_layer, cx)
+            });
         Some(
             div()
                 .absolute()
                 .inset_0()
-                .child(self.trash_frame("Trash", 560., content, cx))
+                .child(frame("Trash", 560., content, Self::close_trash_layer, cx))
                 .children(confirm),
         )
-    }
-
-    fn trash_frame(&self, title: &'static str, width: f32, content: Div, cx: &mut Context<Self>) -> AnyElement {
-        let close = cx.listener(|this, _: &(), _, cx| {
-            this.close_trash_layer();
-            cx.notify();
-        });
-        frame(title.into(), width, content, close, cx)
     }
 }

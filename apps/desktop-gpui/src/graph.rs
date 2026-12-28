@@ -272,6 +272,11 @@ impl GraphView {
         }));
     }
 
+    fn focused(&self) -> Option<usize> {
+        let id = self.focus.as_ref()?;
+        self.nodes.iter().position(|n| &n.id == id)
+    }
+
     fn center(&self) -> (f32, f32) {
         let center = self.bounds.get().center();
         (center.x.as_f32(), center.y.as_f32())
@@ -309,11 +314,7 @@ impl GraphView {
 
     /// Centers the focused page, or fits everything.
     fn aim(&mut self) {
-        if let Some(ix) = self
-            .focus
-            .as_ref()
-            .and_then(|id| self.nodes.iter().position(|n| &n.id == id))
-        {
+        if let Some(ix) = self.focused() {
             let body = self.layout.bodies[ix];
             self.camera = Camera {
                 offset: (-body.x * FOCUS_ZOOM, -body.y * FOCUS_ZOOM),
@@ -386,10 +387,7 @@ impl GraphView {
         let bounds = self.bounds.clone();
         let (nodes, edges, camera) = (self.nodes.clone(), self.edges.clone(), self.camera);
         let positions: Vec<(f32, f32)> = self.layout.bodies.iter().map(|b| (b.x, b.y)).collect();
-        let focus = self
-            .focus
-            .as_ref()
-            .and_then(|id| self.nodes.iter().position(|n| &n.id == id));
+        let focus = self.focused();
         let lit = self.hover.or(focus);
         let near: HashSet<usize> = lit
             .into_iter()

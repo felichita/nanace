@@ -11,9 +11,8 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::api::{Member, OrgMember, Team};
-use crate::dialog::{Dialog, Form, avatar, choice, hint, two_lines};
-use crate::icon_button;
-use crate::ui::palette;
+use crate::dialog::{Dialog, Form, choice, footer};
+use crate::ui::{avatar, hint, icon_button, palette, two_lines};
 
 /// Role names on the server and what the app calls them. Agents are service
 /// accounts: they create pages and edit only their own.
@@ -33,6 +32,22 @@ fn labels(roles: &[(&str, &'static str)]) -> Vec<SharedString> {
 fn position(roles: &[(&str, &str)], role: &str) -> usize {
     // An unknown role has no label rather than a wrong one.
     roles.iter().position(|(name, _)| *name == role).unwrap_or(usize::MAX)
+}
+
+/// Who a line of a list is about; the role and buttons follow.
+fn person_row(person: &Member, name: String, about: String, cx: &App) -> Div {
+    let colors = palette(cx);
+    h_flex()
+        .px_1()
+        .gap_3()
+        .rounded(px(6.))
+        .hover(|s| s.bg(colors.hover))
+        .child(avatar(person.name(), cx))
+        .child(two_lines(name, about, cx))
+}
+
+fn list(id: &'static str, height: f32, rows: Vec<AnyElement>) -> Stateful<Div> {
+    v_flex().id(id).max_h(px(height)).overflow_y_scroll().children(rows)
 }
 
 pub struct TeamMembers {
@@ -80,15 +95,17 @@ impl TeamMembers {
         );
     }
 
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+        self.form.refresh(cx);
+    }
+
     fn put(&mut self, email: String, role: usize, cx: &mut Context<Self>) {
         let team = self.team.id.clone();
         self.run(
             cx,
             move |s| s.client.put_member(s.org(), &team, &email, TEAM_ROLES[role].0),
-            |this, (), cx| {
-                this.reload(cx);
-                this.form.refresh(cx);
-            },
+            |this, (), cx| this.changed(cx),
         );
     }
 
@@ -106,17 +123,13 @@ impl TeamMembers {
         self.run(
             cx,
             move |s| s.client.remove_member(s.org(), &team, &user),
-            |this, (), cx| {
-                this.reload(cx);
-                this.form.refresh(cx);
-            },
+            |this, (), cx| this.changed(cx),
         );
     }
 }
 
 impl Render for TeamMembers {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = palette(cx);
         let manage = self.form.session.ws.org.admin || self.team.my_role.as_deref() == Some("admin");
         let busy = self.form.busy();
         let rows: Vec<AnyElement> = self
@@ -126,16 +139,9 @@ impl Render for TeamMembers {
             .enumerate()
             .map(|(ix, m)| {
                 let (email, user) = (m.email.clone(), m.user_id.clone());
-                let name = m.display_name.clone().unwrap_or_else(|| m.email.clone());
-                let second = m.display_name.as_ref().map(|_| m.email.clone()).unwrap_or_default();
-                h_flex()
+                let about = m.display_name.as_ref().map(|_| m.email.clone());
+                person_row(m, m.name().to_owned(), about.unwrap_or_default(), cx)
                     .min_h(px(40.))
-                    .px_1()
-                    .gap_3()
-                    .rounded(px(6.))
-                    .hover(|s| s.bg(colors.hover))
-                    .child(avatar(&name, cx))
-                    .child(two_lines(name, second, cx))
                     .child(choice(
                         ("role", ix),
                         labels(&TEAM_ROLES),
@@ -184,13 +190,7 @@ impl Render for TeamMembers {
             .when(self.members.is_none() && self.form.error.is_none(), |el| {
                 el.child(hint("Loading…", cx))
             })
-            .child(
-                v_flex()
-                    .id("members")
-                    .max_h(px(400.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .child(list("members", 400., rows))
             .when(!manage, |el| {
                 el.child(hint("Only teamspace admins can change members.", cx))
             })
@@ -263,31 +263,25 @@ impl Render for OrgMembers {
             .flatten()
             .enumerate()
             .map(|(ix, m)| {
-                let (asked, user) = (m.clone(), m.user_id.clone());
-                let me = m.user_id == ws.user_id;
-                let name = m.display_name.clone().unwrap_or_else(|| m.email.clone());
+                let person = &m.person;
+                let (asked, user) = (m.clone(), person.user_id.clone());
+                let me = person.user_id == ws.user_id;
                 let teams = if m.teams.is_empty() {
                     "No teamspaces".to_owned()
                 } else {
                     m.teams.join(", ")
                 };
-                let second = match m.display_name {
-                    Some(_) => format!("{} · {teams}", m.email),
+                let about = match person.display_name {
+                    Some(_) => format!("{} · {teams}", person.email),
                     None => teams,
                 };
-                let shown = if me { format!("{name} (you)") } else { name.clone() };
-                h_flex()
+                let name = format!("{}{}", person.name(), if me { " (you)" } else { "" });
+                person_row(person, name, about, cx)
                     .min_h(px(44.))
-                    .px_1()
-                    .gap_3()
-                    .rounded(px(6.))
-                    .hover(|s| s.bg(colors.hover))
-                    .child(avatar(&name, cx))
-                    .child(two_lines(shown, second, cx))
                     .child(choice(
                         ("org-role", ix),
                         labels(&ORG_ROLES),
-                        position(&ORG_ROLES, &m.role),
+                        position(&ORG_ROLES, &person.role),
                         busy,
                         cx.listener(move |this, role: &usize, _, cx| this.set_role(user.clone(), *role, cx)),
                     ))
@@ -306,7 +300,7 @@ impl Render for OrgMembers {
             })
             .collect();
         let confirm = self.confirm.clone().map(|m| {
-            let user = m.user_id.clone();
+            let user = m.person.user_id.clone();
             v_flex()
                 .p_3()
                 .gap_3()
@@ -315,12 +309,10 @@ impl Render for OrgMembers {
                 .border_color(colors.danger.opacity(0.4))
                 .child(format!(
                     "Remove from workspace? {} will lose access to {} and every teamspace in it.",
-                    m.email, ws.org.name
+                    m.person.email, ws.org.name
                 ))
                 .child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
+                    footer()
                         .child(
                             Button::new("keep")
                                 .label("Cancel")
@@ -348,12 +340,6 @@ impl Render for OrgMembers {
             .when(self.members.is_none() && self.form.error.is_none(), |el| {
                 el.child(hint("Loading…", cx))
             })
-            .child(
-                v_flex()
-                    .id("org-members")
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .child(list("org-members", 420., rows))
     }
 }

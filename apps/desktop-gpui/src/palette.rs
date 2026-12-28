@@ -5,14 +5,15 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
+use crate::Desktop;
 use crate::api::{PageSummary, SearchHit};
-use crate::ui::{icon, palette, relative_time};
-use crate::{Desktop, Session};
+use crate::session::Session;
+use crate::ui::{hint, icon, one_line, overlay, palette, relative_time, search_field};
 
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
 /// The server's search by meaning needs a few letters to work with.
@@ -65,7 +66,7 @@ impl Palette {
             .cloned()
             .map(Item::Hit)
             .collect();
-        let writable = session.ws.teams.iter().any(|(t, _)| session.may_write(&t.id));
+        let writable = session.writable_teams().next().is_some();
         pages
             .into_iter()
             .map(Item::Page)
@@ -175,6 +176,8 @@ impl Desktop {
         let (session, state) = (self.session.clone()?, self.palette.as_ref()?);
         let colors = palette(cx);
         let blank = state.input.read(cx).value().trim().is_empty();
+        let action =
+            |line: Stateful<Div>, name, label: String| line.child(icon(name, 16., colors.ink_3)).child(one_line(label));
         let mut heading = "";
         let rows: Vec<AnyElement> = state
             .items(&session, cx)
@@ -188,8 +191,7 @@ impl Desktop {
                     Item::New(_) | Item::Import | Item::Claude | Item::Graph => "Actions",
                 };
                 let first = std::mem::replace(&mut heading, group) != group;
-                let team = |id: &str| session.team(id).map(|t| t.name.clone()).unwrap_or_default();
-                let small = || div().flex_none().text_size(px(12.)).text_color(colors.ink_3);
+                let small = |text: SharedString| hint(text, cx).flex_none();
                 let line = h_flex()
                     .id(ix)
                     .min_h(px(36.))
@@ -205,9 +207,9 @@ impl Desktop {
                 let line = match item {
                     Item::Page(page) => line
                         .child(icon(IconName::FileText, 16., colors.ink_3))
-                        .child(div().min_w_0().truncate().child(page.title))
-                        .child(small().child(team(&page.team_id)))
-                        .child(small().ml_auto().child(relative_time(&page.updated_at))),
+                        .child(one_line(page.title))
+                        .child(small(session.team_name(&page.team_id)))
+                        .child(small(relative_time(&page.updated_at)).ml_auto()),
                     Item::Hit(hit) => line
                         .py_2()
                         .items_start()
@@ -219,89 +221,52 @@ impl Desktop {
                                 .child(
                                     h_flex()
                                         .gap_2()
-                                        .child(div().min_w_0().truncate().child(hit.title))
-                                        .child(small().child(team(&hit.team_id))),
+                                        .child(one_line(hit.title))
+                                        .child(small(session.team_name(&hit.team_id))),
                                 )
-                                .child(
-                                    div()
-                                        .line_clamp(2)
-                                        .text_size(px(12.))
-                                        .text_color(colors.ink_3)
-                                        .child(hit.snippet.replace('\n', " ")),
-                                ),
+                                .child(hint(hit.snippet.replace('\n', " "), cx).line_clamp(2)),
                         ),
-                    Item::New(title) => {
-                        line.child(icon(IconName::Plus, 16., colors.ink_3))
-                            .child(div().min_w_0().truncate().child(match title {
-                                Some(title) => format!("New page “{title}”"),
-                                None => "New page".to_owned(),
-                            }))
-                    }
-                    Item::Import => line
-                        .child(icon(IconName::BrainCircuit, 16., colors.ink_3))
-                        .child("Import Claude memory"),
-                    Item::Claude => line
-                        .child(icon(IconName::Plug, 16., colors.ink_3))
-                        .child("Connect to Claude"),
-                    Item::Graph => line
-                        .child(icon(IconName::Network, 16., colors.ink_3))
-                        .child("Open graph"),
+                    Item::New(title) => action(
+                        line,
+                        IconName::Plus,
+                        title.map_or_else(|| "New page".to_owned(), |title| format!("New page “{title}”")),
+                    ),
+                    Item::Import => action(line, IconName::BrainCircuit, "Import Claude memory".to_owned()),
+                    Item::Claude => action(line, IconName::Plug, "Connect to Claude".to_owned()),
+                    Item::Graph => action(line, IconName::Network, "Open graph".to_owned()),
                 };
                 v_flex()
-                    .when(first, |el| el.child(small().px_2().py_1p5().child(group)))
+                    .when(first, |el| el.child(small(group.into()).px_2().py_1p5()))
                     .child(line)
                     .into_any_element()
             })
             .collect();
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(black().opacity(0.4))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.palette = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    v_flex()
-                        .mx_auto()
-                        .mt(relative(0.1))
-                        .w(px(620.))
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .bg(colors.popover)
-                        .border_1()
-                        .border_color(colors.line)
-                        .shadow_xl()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            h_flex()
-                                .h(px(48.))
-                                .px_4()
-                                .gap_2()
-                                .border_b_1()
-                                .border_color(colors.line)
-                                .child(icon(IconName::Search, 18., colors.ink_3))
-                                .child(div().flex_1().child(Input::new(&state.input).appearance(false)))
-                                .when(state.searching, |el| {
-                                    el.child(div().text_size(px(12.)).text_color(colors.ink_3).child("Searching…"))
-                                }),
-                        )
-                        .child(
-                            v_flex()
-                                .id("results")
-                                .max_h(px(420.))
-                                .overflow_y_scroll()
-                                .track_scroll(&state.scroll)
-                                .p_1p5()
-                                .children(rows),
-                        ),
-                ),
-        )
+        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.palette = None;
+            cx.notify();
+        });
+        let panel = v_flex()
+            .mt(relative(0.1))
+            .w(px(620.))
+            .overflow_hidden()
+            .child(
+                search_field(&state.input, 18., cx)
+                    .h(px(48.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(colors.line)
+                    .when(state.searching, |el| el.child(hint("Searching…", cx))),
+            )
+            .child(
+                v_flex()
+                    .id("results")
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .track_scroll(&state.scroll)
+                    .p_1p5()
+                    .children(rows),
+            );
+        Some(overlay(panel, close, cx))
     }
 }
 

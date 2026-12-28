@@ -8,6 +8,7 @@ use crate::claude::{self, ClaudeStatus, Paths, RotationState, Target};
 use crate::p2p::P2p;
 
 const TOKEN_DAYS: u32 = 30;
+const ROTATION: &str = "claude-rotation.json";
 const INSTALLED_APP: &str = "/Applications/nanace.app/Contents/MacOS";
 
 /// Replaces the home and settings directories in tests of the prototype.
@@ -40,27 +41,32 @@ pub fn bundled(name: &str) -> Option<PathBuf> {
 
 /// The server the installed app uses.
 pub fn installed_server() -> Option<String> {
-    let bytes = std::fs::read(config_dir().join("dev.nanace.desktop/settings.json")).ok()?;
+    let bytes = std::fs::read(installed("settings.json")).ok()?;
     let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     settings.get("server_url")?.as_str().map(str::to_owned)
+}
+
+/// A file of the installed app's settings.
+fn installed(name: &str) -> PathBuf {
+    config_dir().join("dev.nanace.desktop").join(name)
+}
+
+fn load_rotation() -> RotationState {
+    RotationState::load(&installed(ROTATION))
 }
 
 fn paths() -> Paths {
     Paths {
         home: home(),
         config_dir: config_dir(),
-        token_dir: config_dir().join("dev.nanace.desktop").join("claude"),
+        token_dir: installed("claude"),
     }
-}
-
-fn rotation_file() -> PathBuf {
-    config_dir().join("dev.nanace.desktop").join("claude-rotation.json")
 }
 
 pub fn status() -> ClaudeStatus {
     ClaudeStatus {
         mcp_binary: bundled("nanace-mcp").map(|path| path.display().to_string()),
-        ..claude::status(&paths(), &RotationState::load(&rotation_file()))
+        ..claude::status(&paths(), &load_rotation())
     }
 }
 
@@ -75,16 +81,12 @@ pub fn connect(
 ) -> Result<ClaudeStatus, String> {
     let binary = bundled("nanace-mcp").ok_or("The MCP server was not found next to this program or in the app.")?;
     let paths = paths();
-    let mut rotation = RotationState::load(&rotation_file());
+    let mut rotation = load_rotation();
     for &target in targets {
         // Every earlier token for this target goes, with rotated copies.
-        session
-            .revoke_tokens_named(target.token_name())
-            .map_err(|err| err.to_string())?;
+        session.revoke_tokens_named(target.token_name())?;
         let scope = if allow_writes { "write" } else { "read" };
-        let token = session
-            .create_token(target.token_name(), scope, TOKEN_DAYS)
-            .map_err(|err| err.to_string())?;
+        let token = session.create_token(target.token_name(), scope, TOKEN_DAYS)?;
         let connected = claude::write_token(&paths, target, &token).and_then(|file| {
             let mut env = claude::server_env(session.server(), &file, org, allow_writes);
             env.extend(p2p_env(session.server(), &paths, target, p2p));
@@ -98,7 +100,7 @@ pub fn connect(
             return Err(err);
         }
         rotation.set(target, Some(claude::now_secs()));
-        rotation.save(&rotation_file())?;
+        rotation.save(&installed(ROTATION))?;
     }
     Ok(status())
 }
@@ -118,7 +120,7 @@ fn p2p_env(server: &str, paths: &Paths, target: Target, p2p: &P2p) -> claude::En
 
 /// Removes the entry and revokes its token.
 pub fn disconnect(client: &Client, target: Target) -> Result<ClaudeStatus, String> {
-    client.writable().map_err(|err| err.to_string())?;
+    client.writable()?;
     let paths = paths();
     let token = claude::existing_token(&paths, target);
     let same_server = claude::current_entry(&paths, target)
@@ -131,9 +133,9 @@ pub fn disconnect(client: &Client, target: Target) -> Result<ClaudeStatus, Strin
     if let Some(token) = token.filter(|_| same_server) {
         client.revoke_token(&token);
     }
-    let mut rotation = RotationState::load(&rotation_file());
+    let mut rotation = load_rotation();
     rotation.set(target, None);
-    rotation.save(&rotation_file())?;
+    rotation.save(&installed(ROTATION))?;
     Ok(status())
 }
 

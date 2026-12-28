@@ -14,12 +14,12 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
+use crate::Desktop;
 use crate::api::{Team, TeamPolicy};
 use crate::claude::now_secs;
-use crate::dialog::{Dialog, Form, choice, frame, hint, note};
+use crate::dialog::{Dialog, Form, choice, footer, frame};
 use crate::p2p::{Activity, Pending, Settings, State, WhoAmI};
-use crate::ui::{icon, palette, team_icon};
-use crate::{Desktop, signin};
+use crate::ui::{hint, icon, icon_button, note, one_line, palette, team_icon};
 
 const REFRESH: Duration = Duration::from_secs(5);
 /// How often the window looks for requests that wait for the user.
@@ -111,11 +111,8 @@ impl P2pDialog {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let Ok(p2p) = self.form.desktop.read_with(cx, |desktop, _| desktop.p2p.clone()) else {
-            return;
-        };
-        let session = self.form.session.clone();
-        let task = cx.background_executor().spawn(async move {
+        let p2p = self.form.p2p.clone();
+        let task = self.form.session.run(cx, move |session| {
             let state = p2p.state(&session.client)?;
             let daemon = if state.running {
                 Some((
@@ -131,7 +128,7 @@ impl P2pDialog {
             if let Some((_, settings, _)) = &daemon {
                 for (team, _) in &session.ws.teams {
                     let policy = session.client.p2p_policy(session.org(), &team.id);
-                    policies.push((team.id.clone(), policy.map_err(|err| err.to_string())?));
+                    policies.push((team.id.clone(), policy?));
                     let trusts = settings
                         .teams
                         .iter()
@@ -166,42 +163,27 @@ impl P2pDialog {
     }
 
     fn enable(&mut self, cx: &mut Context<Self>) {
-        let Ok(p2p) = self.form.desktop.read_with(cx, |desktop, _| desktop.p2p.clone()) else {
-            return;
-        };
-        let session = self.form.session.clone();
-        let task = cx.spawn(async move |_, cx| {
-            // Checked before the user is sent to the browser.
-            session.client.writable().map_err(|err| err.to_string())?;
-            let server = session.client.server().to_owned();
-            let fresh = signin::interactive(server, session.ws.email.clone(), cx).await?;
-            cx.background_executor().spawn(async move { p2p.enable(&fresh) }).await
-        });
-        self.run_task(cx, task, |this, (), cx| this.changed(cx));
+        let p2p = self.form.p2p.clone();
+        self.run_confirmed(cx, move |_, fresh| p2p.enable(fresh), |this, (), cx| this.changed(cx));
     }
 
     fn disable(&mut self, cx: &mut Context<Self>) {
-        let Ok(p2p) = self.form.desktop.read_with(cx, |desktop, _| desktop.p2p.clone()) else {
-            return;
-        };
-        let client = self.form.session.client.clone();
-        let task = cx.background_executor().spawn(async move { p2p.disable(&client) });
-        self.run_task(cx, task, |this, (), cx| this.changed(cx));
+        let p2p = self.form.p2p.clone();
+        self.run(cx, move |s| p2p.disable(&s.client), |this, (), cx| this.changed(cx));
     }
 
     fn daemon(&mut self, method: &'static str, params: Value, cx: &mut Context<Self>) {
-        let Ok(p2p) = self.form.desktop.read_with(cx, |desktop, _| desktop.p2p.clone()) else {
-            return;
-        };
-        let task = cx
-            .background_executor()
-            .spawn(async move { p2p.call::<IgnoredAny>(method, params).map(|_| ()) });
-        self.run_task(cx, task, |this, (), cx| this.changed(cx));
+        let p2p = self.form.p2p.clone();
+        self.run(
+            cx,
+            move |_| p2p.call::<IgnoredAny>(method, params),
+            |this, _, cx| this.changed(cx),
+        );
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.reload(cx);
-        self.form.desktop.update(cx, |desktop, cx| desktop.watch_p2p(cx)).ok();
+        self.form.window(cx, |desktop, cx| desktop.watch_p2p(cx));
     }
 
     /// Only the owner turns P2P on for a team, with its policy page.
@@ -298,11 +280,15 @@ impl P2pDialog {
                     .text_size(px(12.))
                     .child(text)
                     .child(
-                        icon_button_small(ElementId::from(SharedString::from(format!("untrust-{ix}-{row}"))))
-                            .tooltip("Stop trusting")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.daemon("set_trusted", params.clone(), cx);
-                            })),
+                        icon_button(
+                            ElementId::from(SharedString::from(format!("untrust-{ix}-{row}"))),
+                            IconName::X,
+                        )
+                        .xsmall()
+                        .tooltip("Stop trusting")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.daemon("set_trusted", params.clone(), cx);
+                        })),
                     )
                     .into_any_element()
             })
@@ -377,7 +363,7 @@ impl P2pDialog {
                 h_flex()
                     .gap_2()
                     .child(icon(IconName::Radio, 13., colors.ink_3))
-                    .child(div().min_w_0().truncate().text_size(px(12.)).child(c.peer_id.clone()))
+                    .child(one_line(c.peer_id.clone()).text_size(px(12.)))
                     .child(hint(how, cx).flex_none())
             })
             .collect();
@@ -392,7 +378,7 @@ impl P2pDialog {
                 .text_size(px(13.))
                 .child(icon(arrow, 13., colors.ink_3))
                 .child(hint(kind.to_owned(), cx).w(px(48.)).flex_none())
-                .child(div().flex_1().min_w_0().truncate().child(who.to_owned()))
+                .child(one_line(who.to_owned()).flex_1())
                 .child(div().text_color(colors.ink_2).child(state))
                 .child(hint(trace.to_owned(), cx))
         };
@@ -421,10 +407,6 @@ impl P2pDialog {
             })
             .children(exchanges)
     }
-}
-
-fn icon_button_small(id: ElementId) -> Button {
-    crate::icon_button(id, IconName::X).xsmall()
 }
 
 impl Render for P2pDialog {
@@ -711,7 +693,7 @@ impl Desktop {
         }
         let id = request.request_id.clone();
         let button = |name: &'static str, label: &'static str| Button::new(name).label(label).disabled(busy);
-        let buttons = h_flex().justify_end().gap_2();
+        let buttons = footer();
         let buttons = if answer.is_some() {
             let review = |allow: bool| {
                 let params = json!({ "request_id": id, "allow": allow });
@@ -774,11 +756,10 @@ impl Desktop {
         } else {
             "An agent asks for your agent's help"
         };
-        let close = cx.listener(|this, _: &(), _, cx| {
+        let close = |this: &mut Self| {
             this.hide_prompt();
-            cx.notify();
-        });
-        Some(frame(title.into(), 560., content, close, cx))
+        };
+        Some(frame(title, 560., content, close, cx))
     }
 }
 

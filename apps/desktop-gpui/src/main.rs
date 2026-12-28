@@ -18,6 +18,7 @@ mod claude;
 mod claude_dialog;
 mod connect;
 mod dialog;
+mod editing;
 mod force;
 mod graph;
 mod home;
@@ -29,6 +30,7 @@ mod p2p;
 mod p2p_dialog;
 mod page;
 mod palette;
+mod session;
 mod settings;
 mod sidebar;
 mod signin;
@@ -52,22 +54,21 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use markdown_editor::{BlockEditorEvent, BlockEditorState, ImagePolicy};
-use nanace_core::validate::is_protected_title;
 
-use api::{ApiError, Client, Edit, Links, Page, PageSummary, Team, Workspace};
+use api::{ApiError, Client, Links, Page, READ_ONLY, Team};
 use dialog::Modal;
 use graph::{GraphView, OpenPage};
 use p2p::P2p;
 use p2p_dialog::Prompts;
 use palette::Palette;
+use session::Session;
 use trash::Trash;
+use ui::{crumb, drag_area, icon_button};
 
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
-const SAVE_DELAY: Duration = Duration::from_millis(700);
 const MEASURED_PAGE_DELAY: Duration = Duration::from_secs(12);
 const TOAST_TIME: Duration = Duration::from_secs(6);
-const READ_ONLY: &str = "This window only reads your data; sign out and sign in here to change things";
-const MAX_TAGS: usize = 20;
+const UNTITLED: &str = "Untitled";
 
 /// Runs the few things that need Tokio: the sign-in listener and the P2P
 /// daemon.
@@ -88,54 +89,6 @@ enum SignIn {
     Email,
     /// The installed app's sign-in, read-only.
     Saved,
-}
-
-struct Session {
-    client: Client,
-    ws: Workspace,
-}
-
-impl Session {
-    fn org(&self) -> &str {
-        &self.ws.org.id
-    }
-
-    fn pages(&self) -> impl Iterator<Item = &PageSummary> {
-        self.ws.teams.iter().flat_map(|(_, pages)| pages)
-    }
-
-    fn page(&self, id: &str) -> Option<&PageSummary> {
-        self.pages().find(|p| p.id == id)
-    }
-
-    fn team(&self, id: &str) -> Option<&Team> {
-        self.ws.teams.iter().map(|(team, _)| team).find(|t| t.id == id)
-    }
-
-    /// For duplicate titles, the most recent page wins.
-    fn page_by_title(&self, title: &str) -> Option<String> {
-        let title = title.trim().to_lowercase();
-        self.pages()
-            .filter(|p| p.title.to_lowercase() == title)
-            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-            .map(|p| p.id.clone())
-    }
-
-    /// Whether the user's role lets them add and delete pages in the team.
-    fn may_write(&self, team_id: &str) -> bool {
-        self.team(team_id)
-            .is_some_and(|t| matches!(t.my_role.as_deref(), Some("writer" | "admin")))
-    }
-
-    /// The same rule as the server: writers edit, only admins touch
-    /// `Policy:` and `Wiki:` pages.
-    fn may_change(&self, team_id: &str, title: &str) -> bool {
-        self.may_write(team_id)
-            && (!is_protected_title(title)
-                || self
-                    .team(team_id)
-                    .is_some_and(|t| t.my_role.as_deref() == Some("admin")))
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -219,7 +172,7 @@ impl Desktop {
                 .placeholder("Email (dev sign-in)")
                 .default_value(auto_email.clone().unwrap_or_default())
         });
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Untitled"));
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder(UNTITLED));
         let new_tag = cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag"));
         let scroll = ScrollHandle::new();
         let editor = cx.new(|cx| {
@@ -239,9 +192,9 @@ impl Desktop {
                 })
                 .ok();
             }),
-            cx.subscribe_in(&email, window, |this, _, event: &InputEvent, window, cx| {
+            cx.subscribe(&email, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.sign_in(SignIn::Email, window, cx);
+                    this.sign_in(SignIn::Email, cx);
                 }
             }),
             cx.subscribe_in(&new_tag, window, |this, input, event: &InputEvent, window, cx| {
@@ -304,9 +257,9 @@ impl Desktop {
             _subscriptions: subscriptions,
         };
         if std::env::var_os("NANACE_PROTOTYPE_SAVED_SESSION").is_some() {
-            this.sign_in(SignIn::Saved, window, cx);
+            this.sign_in(SignIn::Saved, cx);
         } else if auto_email.is_some() {
-            this.sign_in(SignIn::Email, window, cx);
+            this.sign_in(SignIn::Email, cx);
         }
         if let Ok(id) = std::env::var("NANACE_PROTOTYPE_PAGE") {
             cx.spawn_in(window, async move |this, cx| {
@@ -318,7 +271,7 @@ impl Desktop {
         this
     }
 
-    fn sign_in(&mut self, how: SignIn, window: &mut Window, cx: &mut Context<Self>) {
+    fn sign_in(&mut self, how: SignIn, cx: &mut Context<Self>) {
         if self.signing_in {
             return;
         }
@@ -340,18 +293,12 @@ impl Desktop {
                         (None, SignIn::Saved) => Client::saved_session(&server)?,
                         (None, _) => Client::dev_login(&server, &email)?,
                     };
-                    match client.workspace(None) {
-                        Ok(ws) => Ok(Session { client, ws }),
-                        Err(err) => {
-                            client.end();
-                            Err(err)
-                        }
-                    }
+                    let ws = client.workspace(None).inspect_err(|_| client.end())?;
+                    Ok::<_, String>(Session { client, ws })
                 })
                 .await
-                .map_err(|err: ApiError| err.to_string())
         });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |this, cx| {
                 this.signing_in = false;
@@ -369,228 +316,25 @@ impl Desktop {
         .detach();
     }
 
-    fn may_edit(&self) -> bool {
-        match (&self.session, &self.page) {
-            (Some(session), Some(page)) => !session.client.readonly && session.may_change(&page.team_id, &page.title),
-            _ => false,
-        }
-    }
-
-    /// The page as edited, if it differs from the saved one.
-    fn unsaved(&self, cx: &App) -> Option<Edit> {
-        let page = self.page.as_ref()?;
-        if !self.may_edit() {
-            return None;
-        }
-        let title = self.title.read(cx).value().trim().to_owned();
-        let title = if title.is_empty() { "Untitled".to_owned() } else { title };
-        let edited = self.markdown(cx);
-        let content = if edited == self.baseline {
-            page.content.clone()
-        } else {
-            let (front_matter, _) = wiki::split_front_matter(&page.content);
-            let gap = if front_matter.is_empty() || front_matter.ends_with('\n') {
-                ""
-            } else {
-                "\n\n"
-            };
-            format!("{front_matter}{gap}{edited}")
+    /// Runs `work` for the session off the main thread, then `done` with what
+    /// came of it. Dropping the task cancels both.
+    fn request<T: Send + 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Session) -> Result<T, ApiError> + Send + 'static,
+        done: impl FnOnce(&mut Self, Result<T, String>, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let Some(session) = &self.session else {
+            return Task::ready(());
         };
-        let changed = title != page.title || content != page.content || self.tags != page.tags;
-        changed.then(|| Edit {
-            title,
-            content,
-            tags: self.tags.clone(),
-        })
-    }
-
-    fn markdown(&self, cx: &App) -> String {
-        wiki::unlink_pages(&self.editor.read(cx).source())
-    }
-
-    fn open(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.route = Route::Page;
-        cx.notify();
-        if matches!(self.status, Status::Saving) || self.unsaved(cx).is_some() {
-            if matches!(self.status, Status::Failed(_)) {
-                self.show_toast("Your latest edits here were not saved yet", None, cx);
-            } else {
-                self.open_next = Some(id);
-                self.save(window, cx);
-            }
-            return;
-        }
-        self.load(id, window, cx);
-    }
-
-    /// Replaces the editor with the server's copy of page `id`.
-    fn load(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        self.save_timer = None;
-        self.open_next = None;
-        self.status = Status::Loading;
-        self.page = None;
-        self.links = Links::default();
-        cx.notify();
-        let request = cx.background_executor().spawn(async move {
-            let page = session.client.page(session.org(), &id)?;
-            // The page is still worth showing without them.
-            let links = session.client.links(session.org(), &id).unwrap_or_default();
-            Ok::<_, ApiError>((page, links))
-        });
-        // Kept in `save_timer` so that opening another page cancels this one.
-        self.save_timer = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok((page, links)) => {
-                        this.title
-                            .update(cx, |s, cx| s.set_value(page.title.clone(), window, cx));
-                        let source = wiki::link_pages(wiki::split_front_matter(&page.content).1);
-                        if let Err(err) = this.editor.update(cx, |s, cx| s.set_source(&source, cx)) {
-                            this.status = Status::Failed(err);
-                            cx.notify();
-                            return;
-                        }
-                        this.tags = page.tags.clone();
-                        this.page = Some(page);
-                        this.links = links;
-                        this.baseline = this.markdown(cx);
-                        this.status = Status::Idle;
-                        let readonly = !this.may_edit();
-                        this.editor.update(cx, |s, cx| s.set_readonly(readonly, cx));
-                        this.scroll.set_offset(Point::default());
-                    }
-                    Err(err) => this.status = Status::Failed(err.to_string().into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unsaved(cx).is_none() || matches!(self.status, Status::Saving | Status::Failed(_)) {
-            return;
-        }
-        self.save_timer = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            this.update_in(cx, |this, window, cx| this.save(window, cx)).ok();
-        }));
-    }
-
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.status, Status::Saving) {
-            return;
-        }
-        let (Some(session), Some(base), Some(edit)) = (self.session.clone(), self.page.clone(), self.unsaved(cx))
-        else {
-            return;
-        };
-        if !session.may_change(&base.team_id, &edit.title) {
-            self.open_next = None;
-            self.status = Status::Failed("only the teamspace owner can use this title".into());
-            cx.notify();
-            return;
-        }
-        self.status = Status::Saving;
-        cx.notify();
-        let (sent, sent_tags) = (self.markdown(cx), edit.tags.clone());
-        let request = cx
-            .background_executor()
-            .spawn(async move { session.client.save(session.org(), &base, &edit) });
+        let task = session.run(cx, work);
         cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok(page) => {
-                        let renamed = this.page.as_ref().is_some_and(|p| p.title != page.title);
-                        // The server may tidy the tags.
-                        if this.tags == sent_tags {
-                            this.tags = page.tags.clone();
-                        }
-                        this.page = Some(page);
-                        this.baseline = sent;
-                        if renamed {
-                            this.refresh(cx);
-                        }
-                        this.status = Status::Saved;
-                        // Edits typed while the request was in flight.
-                        if this.unsaved(cx).is_some() {
-                            this.save(window, cx);
-                        } else if let Some(next) = this.open_next.take() {
-                            this.load(next, window, cx);
-                        }
-                    }
-                    Err(err) => {
-                        this.open_next = None;
-                        this.status = Status::Failed(err.to_string().into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| done(this, result, window, cx))
+                .ok();
         })
-        .detach();
     }
-
-    fn follow_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(title) = wiki::page_title(url) {
-            match self.session.as_ref().and_then(|s| s.page_by_title(&title)) {
-                Some(id) => self.open(id, window, cx),
-                // As in a wiki: a link to a missing page creates it.
-                None if self.may_edit() => {
-                    let team = self.page.as_ref().map(|p| p.team_id.clone());
-                    self.new_page(team, Some(title), window, cx);
-                }
-                None => self.show_toast(format!("There is no page “{title}” yet"), None, cx),
-            }
-        } else if ["https://", "http://", "mailto:"].iter().any(|s| url.starts_with(s)) {
-            cx.open_url(url);
-        }
-    }
-
-    /// A plain click opens a link to a page; selecting its text does not.
-    fn click_page_link(&mut self, up: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(down) = self.pressed.take() else {
-            return;
-        };
-        let moved = up.position - down;
-        let still = moved.x.abs() < px(3.) && moved.y.abs() < px(3.);
-        if !still || up.button != MouseButton::Left || up.click_count != 1 || up.modifiers.modified() {
-            return;
-        }
-        let link = self.editor.read(cx).link_at(up.position);
-        if let Some((_, _, url)) = link.filter(|(_, _, url)| wiki::page_title(url).is_some()) {
-            self.follow_link(&url, window, cx);
-        }
-    }
-
-    fn add_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tag = self.new_tag.read(cx).value().trim_matches([',', ' ']).to_lowercase();
-        self.new_tag.update(cx, |input, cx| {
-            if !input.value().is_empty() {
-                input.set_value("", window, cx);
-            }
-        });
-        if tag.is_empty() || self.tags.contains(&tag) || self.tags.len() >= MAX_TAGS || !self.may_edit() {
-            return;
-        }
-        self.tags.push(tag);
-        self.tags.sort();
-        self.schedule_save(window, cx);
-        cx.notify();
-    }
-
-    fn remove_tag(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.tags.retain(|t| t != tag);
-        self.schedule_save(window, cx);
-        cx.notify();
-    }
-
-    // ----- the workspace --------------------------------------------------
 
     /// Reloads teams and page lists, as after a page was added or renamed.
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -600,11 +344,11 @@ impl Desktop {
     }
 
     fn load_org(&mut self, org: String, cx: &mut Context<Self>) {
-        let Some(client) = self.session.as_ref().map(|s| s.client.clone()) else {
+        let Some(session) = &self.session else {
             return;
         };
-        let request = cx.background_executor().spawn(async move {
-            let ws = client.workspace(Some(&org))?;
+        let request = session.run(cx, move |s| {
+            let (client, ws) = (s.client.clone(), s.client.workspace(Some(&org))?);
             Ok::<_, ApiError>(Session { client, ws })
         });
         cx.spawn(async move |this, cx| {
@@ -624,24 +368,18 @@ impl Desktop {
     }
 
     fn switch_org(&mut self, org: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unsaved(cx).is_some() || matches!(self.status, Status::Saving) {
-            self.save(window, cx);
-            self.show_toast("Saving your edits first; try again in a moment", None, cx);
-            return;
+        if !self.save_first(window, cx) {
+            self.enter_org(org, cx);
         }
+    }
+
+    /// Shows the start page of `org`, without anything of the one before.
+    fn enter_org(&mut self, org: String, cx: &mut Context<Self>) {
         self.close_page();
         self.graph = None;
         self.route = Route::Home;
         self.load_org(org, cx);
         cx.notify();
-    }
-
-    fn close_page(&mut self) {
-        self.page = None;
-        self.links = Links::default();
-        self.save_timer = None;
-        self.open_next = None;
-        self.status = Status::Idle;
     }
 
     /// Leaves the page, if one is open, and saves its edits.
@@ -700,22 +438,25 @@ impl Desktop {
             self.show_toast("You cannot add pages to any teamspace", None, cx);
             return;
         };
-        let title = title.unwrap_or_else(|| "Untitled".to_owned());
-        let request = cx
-            .background_executor()
-            .spawn(async move { session.client.create(session.org(), &team, &title, "", &[]) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(page) => {
-                    this.refresh(cx);
-                    this.open(page.id, window, cx);
-                }
-                Err(err) => this.show_toast(format!("Could not create a page: {err}"), None, cx),
-            })
-            .ok();
-        })
+        let title = title.unwrap_or_else(|| UNTITLED.to_owned());
+        self.request(
+            window,
+            cx,
+            move |s| s.client.create(s.org(), &team, &title, "", &[]),
+            |this, result, window, cx| this.open_result(result, "create a page", window, cx),
+        )
         .detach();
+    }
+
+    /// Opens a page the server just added to the workspace.
+    fn open_result(&mut self, result: Result<Page, String>, what: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(page) => {
+                self.refresh(cx);
+                self.open(page.id, window, cx);
+            }
+            Err(err) => self.show_toast(format!("Could not {what}: {err}"), None, cx),
+        }
     }
 
     fn trash_page(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -726,73 +467,58 @@ impl Desktop {
             return;
         }
         // Restoring the page should bring back the latest edits too.
-        if self.page.as_ref().is_some_and(|p| p.id == id)
-            && !matches!(self.status, Status::Failed(_))
-            && (matches!(self.status, Status::Saving) || self.unsaved(cx).is_some())
-        {
-            self.save(window, cx);
-            self.show_toast("Saving your edits first; try again in a moment", None, cx);
+        let open = self.page.as_ref().is_some_and(|p| p.id == id);
+        if open && !matches!(self.status, Status::Failed(_)) && self.save_first(window, cx) {
             return;
         }
         let title = session.page(&id).map_or_else(|| "page".to_owned(), |p| p.title.clone());
-        let request = cx.background_executor().spawn({
-            let id = id.clone();
-            async move { session.client.delete(session.org(), &id) }
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            this.update_in(cx, |this, _, cx| match result {
-                Ok(()) => {
-                    if this.page.as_ref().is_some_and(|p| p.id == id) {
-                        this.close_page();
-                        if this.route == Route::Page {
-                            this.route = Route::Home;
-                        }
-                    }
-                    this.refresh(cx);
-                    this.show_toast(format!("Moved “{title}” to Trash"), Some(ToastAction::Restore(id)), cx);
+        let deleted = id.clone();
+        self.request(
+            window,
+            cx,
+            move |s| s.client.delete(s.org(), &deleted),
+            move |this, result, _, cx| {
+                if let Err(err) = result {
+                    this.show_toast(format!("Could not delete: {err}"), None, cx);
+                    return;
                 }
-                Err(err) => this.show_toast(format!("Could not delete: {err}"), None, cx),
-            })
-            .ok();
-        })
+                if this.page.as_ref().is_some_and(|p| p.id == id) {
+                    this.close_page();
+                    if this.route == Route::Page {
+                        this.route = Route::Home;
+                    }
+                }
+                this.refresh(cx);
+                this.show_toast(format!("Moved “{title}” to Trash"), Some(ToastAction::Restore(id)), cx);
+            },
+        )
         .detach();
     }
 
     fn restore_page(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
         if !self.check_writable(cx) {
             return;
         }
-        let request = cx
-            .background_executor()
-            .spawn(async move { session.client.restore(session.org(), &id) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(page) => {
+        self.request(
+            window,
+            cx,
+            move |s| s.client.restore(s.org(), &id),
+            |this, result, window, cx| {
+                if result.is_ok() {
                     this.trash = None;
-                    this.refresh(cx);
-                    this.open(page.id, window, cx);
                 }
-                Err(err) => this.show_toast(format!("Could not restore: {err}"), None, cx),
-            })
-            .ok();
-        })
+                this.open_result(result, "restore", window, cx);
+            },
+        )
         .detach();
     }
 
     /// Forgets the session of this window; a saved sign-in of the installed
     /// app is left alone.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unsaved(cx).is_some() || matches!(self.status, Status::Saving) {
-            self.save(window, cx);
-            self.show_toast("Saving your edits first; try again in a moment", None, cx);
-            return;
+        if !self.save_first(window, cx) {
+            self.leave(cx);
         }
-        self.leave(cx);
     }
 
     /// Back to the sign-in screen, without a session.
@@ -827,11 +553,8 @@ impl Desktop {
         });
         match next {
             Some(org) => {
-                self.close_page();
                 self.modal = None;
-                self.graph = None;
-                self.route = Route::Home;
-                self.load_org(org, cx);
+                self.enter_org(org, cx);
                 self.show_toast("The workspace was deleted", None, cx);
             }
             None => {
@@ -843,11 +566,9 @@ impl Desktop {
 
     fn account_deleted(&mut self, cx: &mut Context<Self>) {
         // The daemon's token went with the account.
-        if let Some(client) = self.session.as_ref().map(|s| s.client.clone()) {
+        if let Some(session) = &self.session {
             let p2p = self.p2p.clone();
-            cx.background_executor()
-                .spawn(async move { p2p.disable(&client) })
-                .detach();
+            session.run(cx, move |s| p2p.disable(&s.client)).detach();
         }
         self.leave(cx);
         self.sign_in_note = Some("Your account was deleted.".into());
@@ -929,6 +650,17 @@ impl Desktop {
     }
 
     fn render_sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = |id: &'static str, label: &'static str, how: SignIn| {
+            Button::new(id)
+                .label(label)
+                .disabled(self.signing_in)
+                .on_click(cx.listener(move |this, _, _, cx| this.sign_in(how, cx)))
+        };
+        let google = if self.signing_in {
+            "Signing in; finish in your browser…"
+        } else {
+            "Continue with Google"
+        };
         v_flex()
             .size_full()
             .items_center()
@@ -938,33 +670,13 @@ impl Desktop {
                     .w(px(320.))
                     .gap_3()
                     .child(div().text_xl().font_semibold().child("Welcome to nanace"))
-                    .child(
-                        Button::new("google")
-                            .primary()
-                            .label(if self.signing_in {
-                                "Signing in; finish in your browser…"
-                            } else {
-                                "Continue with Google"
-                            })
-                            .disabled(self.signing_in)
-                            .on_click(cx.listener(|this, _, window, cx| this.sign_in(SignIn::Google, window, cx))),
-                    )
-                    .child(
-                        Button::new("saved")
-                            .label("Open the app's sign-in, read-only")
-                            .disabled(self.signing_in)
-                            .on_click(cx.listener(|this, _, window, cx| this.sign_in(SignIn::Saved, window, cx))),
-                    )
+                    .child(button("google", google, SignIn::Google).primary())
+                    .child(button("saved", "Open the app's sign-in, read-only", SignIn::Saved))
                     .child(Input::new(&self.email))
-                    .child(
-                        Button::new("sign-in")
-                            .label("Continue with email")
-                            .disabled(self.signing_in)
-                            .on_click(cx.listener(|this, _, window, cx| this.sign_in(SignIn::Email, window, cx))),
-                    )
-                    .child(dialog::hint("Server", cx))
+                    .child(button("sign-in", "Continue with email", SignIn::Email))
+                    .child(ui::hint("Server", cx))
                     .child(Input::new(&self.server))
-                    .children(self.sign_in_note.clone().map(|text| dialog::note(text, false, cx)))
+                    .children(self.sign_in_note.clone().map(|text| ui::note(text, false, cx)))
                     .when_some(self.sign_in_error.clone(), |el, err| {
                         el.child(div().text_sm().text_color(cx.theme().danger).child(err))
                     }),
@@ -1050,34 +762,6 @@ impl Desktop {
             .child(div().flex_1().min_h_0().child(graph.clone()))
             .into_any_element()
     }
-}
-
-/// Lets the user move the window by an empty part of `el`.
-fn drag_area(el: Div) -> Div {
-    el.on_mouse_down(MouseButton::Left, |event, window, _| {
-        if event.click_count == 2 {
-            window.titlebar_double_click();
-        } else {
-            window.start_window_move();
-        }
-    })
-}
-
-fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Button {
-    use gpui_kit::component::Sizable as _;
-    Button::new(id)
-        .ghost()
-        .small()
-        .icon(gpui_kit::component::Icon::new(icon))
-}
-
-fn crumb(icon: IconName, label: impl Into<SharedString>, cx: &App) -> Div {
-    h_flex()
-        .min_w_0()
-        .gap_1p5()
-        .px_1p5()
-        .child(ui::icon(icon, 14., ui::palette(cx).ink_2))
-        .child(div().truncate().child(label.into()))
 }
 
 impl Render for Desktop {

@@ -10,9 +10,9 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::claude::{ClaudeStatus, Target, TargetStatus};
-use crate::dialog::{Dialog, Form, choice, hint, note};
-use crate::ui::{icon, palette, relative_time};
-use crate::{connect, signin};
+use crate::connect;
+use crate::dialog::{Dialog, Form, choice, footer};
+use crate::ui::{hint, icon, note, palette, relative_time};
 
 struct App {
     target: Target,
@@ -82,7 +82,7 @@ impl ClaudeDialog {
         };
         this.load(
             cx,
-            |_| Ok(connect::status()),
+            |_| Ok::<_, String>(connect::status()),
             |this, status, _| {
                 this.chosen = APPS.each_ref().map(|app| {
                     let status = of(&status, app.target);
@@ -95,45 +95,37 @@ impl ClaudeDialog {
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let session = self.form.session.clone();
-        let (Some(org), Ok(p2p)) = (
-            session.ws.orgs.get(self.org).map(|o| o.id.clone()),
-            self.form.desktop.read_with(cx, |desktop, _| desktop.p2p.clone()),
-        ) else {
+        let Some(org) = self.form.session.ws.orgs.get(self.org).map(|o| o.id.clone()) else {
             return;
         };
+        let p2p = self.form.p2p.clone();
         let (chosen, writes) = (self.chosen, self.allow_writes);
         self.done = [false; 2];
-        let task = cx.spawn(async move |_, cx| {
-            // Checked before the user is sent to the browser.
-            session.client.writable().map_err(|err| err.to_string())?;
-            let server = session.client.server().to_owned();
-            let fresh = signin::interactive(server, session.ws.email.clone(), cx).await?;
-            cx.background_executor()
-                .spawn(async move {
-                    let targets: Vec<Target> = APPS
-                        .iter()
-                        .zip(chosen)
-                        .filter_map(|(app, on)| on.then_some(app.target))
-                        .collect();
-                    connect::connect(&fresh, &targets, &org, writes, &p2p)
-                })
-                .await
-        });
-        self.run_task(cx, task, move |this, status, _| {
-            this.status = Some(status);
-            this.done = chosen;
-            this.chosen = [false; 2];
-        });
+        self.run_confirmed(
+            cx,
+            move |_, fresh| {
+                let targets: Vec<Target> = APPS
+                    .iter()
+                    .zip(chosen)
+                    .filter_map(|(app, on)| on.then_some(app.target))
+                    .collect();
+                connect::connect(fresh, &targets, &org, writes, &p2p)
+            },
+            move |this, status, _| {
+                this.status = Some(status);
+                this.done = chosen;
+                this.chosen = [false; 2];
+            },
+        );
     }
 
     fn disconnect(&mut self, target: Target, cx: &mut Context<Self>) {
-        let client = self.form.session.client.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { connect::disconnect(&client, target) });
         self.done = [false; 2];
-        self.run_task(cx, task, |this, status, _| this.status = Some(status));
+        self.run(
+            cx,
+            move |s| connect::disconnect(&s.client, target),
+            |this, status, _| this.status = Some(status),
+        );
     }
 
     fn render_app(&self, ix: usize, status: &TargetStatus, cx: &mut Context<Self>) -> AnyElement {
@@ -289,9 +281,7 @@ impl Render for ClaudeDialog {
                 el.child(note(format!("Connected. {}", after.join(" ")), false, cx))
             })
             .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
+                footer()
                     .when(busy, |el| {
                         el.child(hint("Working; confirm in the browser if it opens…", cx).mr_auto())
                     })

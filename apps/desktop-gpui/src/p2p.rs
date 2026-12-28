@@ -153,7 +153,7 @@ impl P2p {
             available: bundled("nanace-p2p").is_some(),
             enabled: self.enabled_for(client.server()).is_some(),
             running: self.is_running(),
-            node_configured: client.p2p_bootstrap().map_err(|err| err.to_string())?.is_some(),
+            node_configured: client.p2p_bootstrap()?.is_some(),
         })
     }
 
@@ -177,7 +177,7 @@ impl P2p {
     /// the new token.
     fn rotate(&self, client: &Client, saved: &mut Saved) -> Result<(), String> {
         let token = std::fs::read_to_string(self.file("p2p.token")).map_err(|err| err.to_string())?;
-        let Some(token) = client.rotate_token(token.trim()).map_err(|err| err.to_string())? else {
+        let Some(token) = client.rotate_token(token.trim())? else {
             self.stop_daemon();
             saved.enabled = false;
             self.save(saved)?;
@@ -199,10 +199,8 @@ impl P2p {
             return Err(MISSING.to_owned());
         }
         self.stop_daemon();
-        session.revoke_tokens_named(TOKEN_NAME).map_err(|err| err.to_string())?;
-        let token = session
-            .create_token(TOKEN_NAME, "p2p", TOKEN_DAYS)
-            .map_err(|err| err.to_string())?;
+        session.revoke_tokens_named(TOKEN_NAME)?;
+        let token = session.create_token(TOKEN_NAME, "p2p", TOKEN_DAYS)?;
         if let Err(err) = self.write("p2p.token", token.as_bytes()) {
             session.revoke_token(&token);
             return Err(err);
@@ -219,7 +217,7 @@ impl P2p {
     /// Turns P2P off: stops the daemon, revokes its token and forgets the
     /// peer key, so nothing here can act as a peer afterwards.
     pub fn disable(&self, client: &Client) -> Result<(), String> {
-        client.writable().map_err(|err| err.to_string())?;
+        client.writable()?;
         let _setup = self.setup();
         self.stop_daemon();
         if let Ok(token) = std::fs::read_to_string(self.file("p2p.token")) {
@@ -239,8 +237,7 @@ impl P2p {
     fn start(&self, client: &Client) -> Result<(), String> {
         let binary = bundled("nanace-p2p").ok_or(MISSING)?;
         let bootstrap = client
-            .p2p_bootstrap()
-            .map_err(|err| err.to_string())?
+            .p2p_bootstrap()?
             .ok_or("this server has no P2P node configured")?;
         private_dir(&self.dir).map_err(|err| err.to_string())?;
         let secret = random_secret()?;
