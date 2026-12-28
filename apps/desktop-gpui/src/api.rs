@@ -7,6 +7,10 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 const PAGE_SIZE: usize = 200;
+/// Where the window keeps its own sign-in, one entry per server.
+const KEYCHAIN_SERVICE: &str = "dev.nanace.desktop-gpui";
+const TOKEN_NAME: &str = "Nanace desktop";
+const TOKEN_DAYS: u32 = 90;
 pub const READ_ONLY: &str = "This window only reads your data; sign out and sign in here to change things";
 
 #[derive(Debug)]
@@ -213,8 +217,9 @@ pub struct Client {
     /// Set for the desktop app's own sign-in: the prototype must not change
     /// anything with it.
     pub readonly: bool,
-    /// The token was issued for this window, so signing out revokes it.
-    temporary: bool,
+    /// The token was issued for this app and is in its keychain entry, so
+    /// signing out revokes and forgets it.
+    own: bool,
 }
 
 impl Client {
@@ -231,7 +236,7 @@ impl Client {
             server: server_url(server).to_owned(),
             token,
             readonly,
-            temporary: false,
+            own: false,
         }
     }
 
@@ -269,19 +274,51 @@ impl Client {
         }
     }
 
-    /// Trades an interactive session for a write token of this window, valid
-    /// for a day and kept in memory only.
-    pub fn into_window_token(self) -> Result<Self, ApiError> {
-        let token = self.create_token("nanace desktop (GPUI prototype)", "write", 1)?;
-        let mut client = Self::new(&self.server, token, false);
-        client.temporary = true;
+    /// Trades an interactive session for a token of this app and keeps it in
+    /// the OS keychain for the next start.
+    pub fn keep(self) -> Result<Self, ApiError> {
+        let token = self.create_token(TOKEN_NAME, "write", TOKEN_DAYS)?;
+        let client = Self {
+            own: true,
+            ..Self::new(&self.server, token, false)
+        };
+        let kept = keychain(KEYCHAIN_SERVICE, &client.server).and_then(|entry| entry.set_password(&client.token));
+        if let Err(err) = kept {
+            client.end();
+            return Err(ApiError::Transport(format!(
+                "cannot keep the sign-in in the keychain: {err}"
+            )));
+        }
         Ok(client)
     }
 
-    /// Ends the window's own token; other tokens are left alone.
+    /// The sign-in kept for `server`, if there is one.
+    pub fn kept(server: &str) -> Result<Option<Self>, ApiError> {
+        let server = server_url(server);
+        match keychain(KEYCHAIN_SERVICE, server).and_then(|entry| entry.get_password()) {
+            Ok(token) => Ok(Some(Self {
+                own: true,
+                ..Self::new(server, token, false)
+            })),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(ApiError::Transport(format!(
+                "cannot read the sign-in from the keychain: {err}"
+            ))),
+        }
+    }
+
+    /// Ends the app's own sign-in; other tokens are left alone.
     pub fn end(&self) {
-        if self.temporary {
+        if self.own {
             self.revoke_token(&self.token);
+            self.forget();
+        }
+    }
+
+    /// Drops the kept sign-in, as when the server no longer accepts it.
+    pub fn forget(&self) {
+        if let Ok(entry) = keychain(KEYCHAIN_SERVICE, &self.server) {
+            let _ = entry.delete_credential();
         }
     }
 
@@ -289,14 +326,13 @@ impl Client {
     /// OS may ask the user to allow it. The entry is never changed.
     pub fn saved_session(server: &str) -> Result<Self, ApiError> {
         let server = server_url(server);
-        let token = keyring::Entry::new("dev.nanace.desktop", server)
+        let token = keychain("dev.nanace.desktop", server)
             .and_then(|entry| entry.get_password())
             .map_err(|err| ApiError::Transport(format!("no saved sign-in available: {err}")))?;
         Ok(Self::new(server, token, true))
     }
 
-    /// Signs in with the server's dev login (`NANACE_DEV_LOGIN`). The session
-    /// lives in memory only.
+    /// Signs in with the server's dev login (`NANACE_DEV_LOGIN`).
     pub fn dev_login(server: &str, email: &str) -> Result<Self, ApiError> {
         Self::sign_in(server, "/auth/dev-login", json!({ "email": email }))
     }
@@ -598,6 +634,10 @@ pub struct Edit {
     pub title: String,
     pub content: String,
     pub tags: Vec<String>,
+}
+
+fn keychain(service: &str, server: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(service, server)
 }
 
 /// `server` without what people add around an address.

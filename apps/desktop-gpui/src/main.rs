@@ -1,9 +1,9 @@
 //! GPUI prototype of the nanace desktop app. It exists to compare GPUI with
 //! the Tauri app, whose features it repeats.
 //!
-//! Signing in with Google gives this window a write token of its own for a
-//! day, kept in memory. `NANACE_PROTOTYPE_SAVED_SESSION=1` instead opens the
-//! workspace of the installed desktop app's sign-in, read-only.
+//! A sign-in is kept in the OS keychain, as a token of this app, until the
+//! user signs out. `NANACE_PROTOTYPE_SAVED_SESSION=1` instead opens the
+//! workspace of the Tauri app's sign-in, read-only.
 //!
 //! For measurements, `NANACE_PROTOTYPE_EMAIL` (with `NANACE_API_URL`) signs in
 //! at startup and `NANACE_PROTOTYPE_PAGE` opens that page id after 12 seconds.
@@ -67,6 +67,8 @@ use ui::{crumb, drag_area, icon_button};
 
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
 const MEASURED_PAGE_DELAY: Duration = Duration::from_secs(12);
+/// How often tokens that are due for renewal are looked for.
+const CLAUDE_CHECK: Duration = Duration::from_secs(6 * 3600);
 const TOAST_TIME: Duration = Duration::from_secs(6);
 const UNTITLED: &str = "Untitled";
 
@@ -83,11 +85,13 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     &RUNTIME
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum SignIn {
+    /// The one kept from last time, if any.
+    Kept,
     Google,
     Email,
-    /// The installed app's sign-in, read-only.
+    /// The Tauri app's sign-in, read-only.
     Saved,
 }
 
@@ -122,7 +126,7 @@ struct Desktop {
     sign_in_error: Option<SharedString>,
     /// Why the user is back at the sign-in screen, when nothing went wrong.
     sign_in_note: Option<SharedString>,
-    signing_in: bool,
+    signing_in: Option<SignIn>,
     session: Option<Arc<Session>>,
 
     route: Route,
@@ -136,6 +140,7 @@ struct Desktop {
     modal: Option<Modal>,
     p2p: Arc<P2p>,
     prompts: Prompts,
+    claude_watch: Option<Task<()>>,
     toast: Option<Toast>,
     toast_timer: Option<Task<()>>,
 
@@ -163,7 +168,7 @@ impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let server_url = std::env::var("NANACE_API_URL")
             .ok()
-            .or_else(connect::installed_server)
+            .or_else(connect::saved_server)
             .unwrap_or_else(|| DEFAULT_SERVER_URL.to_owned());
         let auto_email = std::env::var("NANACE_PROTOTYPE_EMAIL").ok();
         let server = cx.new(|cx| InputState::new(window, cx).default_value(server_url));
@@ -227,7 +232,7 @@ impl Desktop {
             email,
             sign_in_error: None,
             sign_in_note: None,
-            signing_in: false,
+            signing_in: None,
             session: None,
             route: Route::Home,
             sidebar_open: true,
@@ -240,6 +245,7 @@ impl Desktop {
             modal: None,
             p2p: Arc::new(P2p::new()),
             prompts: Prompts::default(),
+            claude_watch: None,
             toast: None,
             toast_timer: None,
             page: None,
@@ -260,6 +266,8 @@ impl Desktop {
             this.sign_in(SignIn::Saved, cx);
         } else if auto_email.is_some() {
             this.sign_in(SignIn::Email, cx);
+        } else {
+            this.sign_in(SignIn::Kept, cx);
         }
         if let Ok(id) = std::env::var("NANACE_PROTOTYPE_PAGE") {
             cx.spawn_in(window, async move |this, cx| {
@@ -272,10 +280,10 @@ impl Desktop {
     }
 
     fn sign_in(&mut self, how: SignIn, cx: &mut Context<Self>) {
-        if self.signing_in {
+        if self.signing_in.is_some() {
             return;
         }
-        self.signing_in = true;
+        self.signing_in = Some(how);
         self.sign_in_error = None;
         self.sign_in_note = None;
         cx.notify();
@@ -284,29 +292,45 @@ impl Desktop {
         let request = cx.spawn(async move |_, cx| {
             let google = match how {
                 SignIn::Google => Some(signin::google(server.clone(), cx).await?),
-                SignIn::Email | SignIn::Saved => None,
+                _ => None,
             };
             cx.background_executor()
                 .spawn(async move {
                     let client = match (google, how) {
-                        (Some(session), _) => session.into_window_token()?,
+                        (Some(session), _) => session.keep()?,
                         (None, SignIn::Saved) => Client::saved_session(&server)?,
-                        (None, _) => Client::dev_login(&server, &email)?,
+                        (None, SignIn::Kept) => match Client::kept(&server)? {
+                            Some(client) => client,
+                            None => return Ok(None),
+                        },
+                        (None, _) => Client::dev_login(&server, &email)?.keep()?,
                     };
-                    let ws = client.workspace(None).inspect_err(|_| client.end())?;
-                    Ok::<_, String>(Session { client, ws })
+                    let ws = client.workspace(None).inspect_err(|err| match (how, err) {
+                        // Expired or revoked.
+                        (SignIn::Kept, ApiError::Status(401, _)) => client.forget(),
+                        // Offline, for example: it is good for the next time.
+                        (SignIn::Kept, _) => {}
+                        _ => client.end(),
+                    })?;
+                    if how != SignIn::Saved {
+                        // Worth no more than typing the address again.
+                        let _ = connect::save_server(client.server());
+                    }
+                    Ok::<_, String>(Some(Session { client, ws }))
                 })
                 .await
         });
         cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |this, cx| {
-                this.signing_in = false;
+                this.signing_in = None;
                 match result {
-                    Ok(session) => {
+                    Ok(Some(session)) => {
                         this.session = Some(Arc::new(session));
                         this.watch_p2p(cx);
+                        this.watch_claude(cx);
                     }
+                    Ok(None) => {}
                     Err(err) => this.sign_in_error = Some(err.into()),
                 }
                 cx.notify();
@@ -314,6 +338,30 @@ impl Desktop {
             .ok();
         })
         .detach();
+    }
+
+    /// Renews Claude's tokens while the window is open: one that is not used
+    /// or renewed for a month expires.
+    fn watch_claude(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone().filter(|s| !s.client.readonly) else {
+            return;
+        };
+        self.claude_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let renewal = cx.update(|cx| session.run(cx, |s| connect::renew(&s.client)));
+                let expired = renewal.await.is_ok_and(|expired| !expired.is_empty());
+                let text = "Claude's access to nanace expired. Use “Connect to Claude” to renew it.";
+                let shown = this.update(cx, |this, cx| {
+                    if expired {
+                        this.show_toast(text, None, cx);
+                    }
+                });
+                if shown.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(CLAUDE_CHECK).await;
+            }
+        }));
     }
 
     /// Runs `work` for the session off the main thread, then `done` with what
@@ -536,6 +584,7 @@ impl Desktop {
             })
             .detach();
         self.prompts = Prompts::default();
+        self.claude_watch = None;
         self.graph = None;
         self.palette = None;
         self.trash = None;
@@ -653,13 +702,13 @@ impl Desktop {
         let button = |id: &'static str, label: &'static str, how: SignIn| {
             Button::new(id)
                 .label(label)
-                .disabled(self.signing_in)
+                .disabled(self.signing_in.is_some())
                 .on_click(cx.listener(move |this, _, _, cx| this.sign_in(how, cx)))
         };
-        let google = if self.signing_in {
-            "Signing in; finish in your browser…"
-        } else {
-            "Continue with Google"
+        let google = match self.signing_in {
+            Some(SignIn::Google) => "Signing in; finish in your browser…",
+            Some(_) => "Signing in…",
+            None => "Continue with Google",
         };
         v_flex()
             .size_full()

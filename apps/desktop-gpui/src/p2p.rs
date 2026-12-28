@@ -21,7 +21,7 @@ use tokio::process::{Child, ChildStdin, Command};
 
 use crate::api::Client;
 use crate::claude::{Env, now_secs};
-use crate::connect::{bundled, config_dir};
+use crate::connect::{OWN_DIR, bundled, config_dir};
 use crate::runtime;
 use crate::signin::random_secret;
 
@@ -67,7 +67,7 @@ pub struct P2p {
 
 impl P2p {
     pub fn new() -> Self {
-        Self::at(config_dir().join("dev.nanace.desktop-gpui").join("p2p"))
+        Self::at(config_dir().join(OWN_DIR).join("p2p"))
     }
 
     fn at(dir: PathBuf) -> Self {

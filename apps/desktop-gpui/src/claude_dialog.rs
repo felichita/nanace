@@ -269,8 +269,8 @@ impl Render for ClaudeDialog {
             )
             .child(hint(
                 format!(
-                    "Each app gets its own access token, stored in a file only you can read. The installed nanace app \
-                     renews it every 7 days; an unused token expires after 30 days. Connecting asks you to sign in once \
+                    "Each app gets its own access token, stored in a file only you can read. Nanace renews it every 7 days \
+                     while it is open; an unused token expires after 30 days. Connecting asks you to sign in once \
                      and revokes earlier tokens. The server is {}.",
                     session.client.server()
                 ),

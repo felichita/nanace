@@ -1,13 +1,21 @@
-//! Connects Claude to the server, with the same files and entries as the
-//! installed app, which goes on renewing the tokens.
+//! Connects Claude to the server and renews its tokens, with the same files
+//! and entries as the Tauri app.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::api::Client;
 use crate::claude::{self, ClaudeStatus, Paths, RotationState, Target};
 use crate::p2p::P2p;
 
 const TOKEN_DAYS: u32 = 30;
+/// Claude's tokens are renewed once they are this old, in seconds.
+const RENEW_AFTER: u64 = 7 * 24 * 3600;
+/// Held while Claude's entries or tokens change, so that a renewal cannot
+/// overwrite a fresh connection.
+static CHANGING: Mutex<()> = Mutex::new(());
+const INSTALLED_DIR: &str = "dev.nanace.desktop";
+pub const OWN_DIR: &str = "dev.nanace.desktop-gpui";
 const ROTATION: &str = "claude-rotation.json";
 const INSTALLED_APP: &str = "/Applications/nanace.app/Contents/MacOS";
 
@@ -39,16 +47,25 @@ pub fn bundled(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// The server the installed app uses.
-pub fn installed_server() -> Option<String> {
-    let bytes = std::fs::read(installed("settings.json")).ok()?;
-    let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    settings.get("server_url")?.as_str().map(str::to_owned)
+/// The server used last here, else the one of the Tauri app.
+pub fn saved_server() -> Option<String> {
+    [OWN_DIR, INSTALLED_DIR].into_iter().find_map(|dir| {
+        let bytes = std::fs::read(config_dir().join(dir).join("settings.json")).ok()?;
+        let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        settings.get("server_url")?.as_str().map(str::to_owned)
+    })
+}
+
+pub fn save_server(server: &str) -> std::io::Result<()> {
+    let dir = config_dir().join(OWN_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let settings = serde_json::json!({ "server_url": server });
+    std::fs::write(dir.join("settings.json"), settings.to_string())
 }
 
 /// A file of the installed app's settings.
 fn installed(name: &str) -> PathBuf {
-    config_dir().join("dev.nanace.desktop").join(name)
+    config_dir().join(INSTALLED_DIR).join(name)
 }
 
 fn load_rotation() -> RotationState {
@@ -61,6 +78,10 @@ fn paths() -> Paths {
         config_dir: config_dir(),
         token_dir: installed("claude"),
     }
+}
+
+fn changing() -> MutexGuard<'static, ()> {
+    CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn status() -> ClaudeStatus {
@@ -80,6 +101,7 @@ pub fn connect(
     p2p: &P2p,
 ) -> Result<ClaudeStatus, String> {
     let binary = bundled("nanace-mcp").ok_or("The MCP server was not found next to this program or in the app.")?;
+    let _changing = changing();
     let paths = paths();
     let mut rotation = load_rotation();
     for &target in targets {
@@ -121,6 +143,7 @@ fn p2p_env(server: &str, paths: &Paths, target: Target, p2p: &P2p) -> claude::En
 /// Removes the entry and revokes its token.
 pub fn disconnect(client: &Client, target: Target) -> Result<ClaudeStatus, String> {
     client.writable()?;
+    let _changing = changing();
     let paths = paths();
     let token = claude::existing_token(&paths, target);
     let same_server = claude::current_entry(&paths, target)
@@ -139,8 +162,46 @@ pub fn disconnect(client: &Client, target: Target) -> Result<ClaudeStatus, Strin
     Ok(status())
 }
 
+/// Renews the tokens of Claude's connections to this server that are due.
+/// Returns those that cannot be renewed, so the user has to connect again.
+pub fn renew(client: &Client) -> Result<Vec<Target>, String> {
+    client.writable()?;
+    let _changing = changing();
+    let paths = paths();
+    let mut rotation = load_rotation();
+    let mut expired = Vec::new();
+    for target in [Target::Code, Target::Desktop] {
+        let now = claude::now_secs();
+        let here = claude::current_entry(&paths, target)
+            .is_some_and(|(_, env)| env.get("NANACE_API_URL").map(String::as_str) == Some(client.server()));
+        let due = rotation
+            .get(target)
+            .is_none_or(|at| now.saturating_sub(at) >= RENEW_AFTER);
+        let Some(token) = claude::existing_token(&paths, target).filter(|_| here && due) else {
+            continue;
+        };
+        match client.rotate_token(&token) {
+            Ok(Some(token)) => {
+                if claude::replace_token(&paths, target, &token).is_ok() {
+                    rotation.set(target, Some(now));
+                    rotation.save(&installed(ROTATION))?;
+                } else {
+                    // The old token expires soon; do not leave an unused one.
+                    client.revoke_token(&token);
+                    expired.push(target);
+                }
+            }
+            Ok(None) => expired.push(target),
+            // The server cannot be reached: the next check tries again.
+            Err(_) => {}
+        }
+    }
+    Ok(expired)
+}
+
 /// Removes the entries for `server` after the account behind them is gone.
 pub fn forget(server: &str) {
+    let _changing = changing();
     let (paths, status) = (paths(), status());
     if status.code.api_url.as_deref() == Some(server) {
         let _ = claude::disconnect_code(&paths);
