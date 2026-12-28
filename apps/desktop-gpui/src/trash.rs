@@ -7,9 +7,10 @@ use gpui_kit::component::{
     input::{Input, InputState},
     v_flex,
 };
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::*;
 
 use crate::api::TrashItem;
+use crate::dialog::frame;
 use crate::ui::{icon, palette, relative_time};
 use crate::{Desktop, icon_button};
 
@@ -224,56 +225,22 @@ impl Desktop {
                                 .on_click(cx.listener(move |this, _, _, cx| this.purge(id.clone(), cx))),
                         ),
                 );
-            self.dialog("Delete forever?", 400., content, cx)
+            self.trash_frame("Delete forever?", 400., content, cx)
         });
         Some(
             div()
                 .absolute()
                 .inset_0()
-                .child(self.dialog("Trash", 560., content, cx))
+                .child(self.trash_frame("Trash", 560., content, cx))
                 .children(confirm),
         )
     }
 
-    /// A titled box over a dimmed window; a click outside closes it.
-    fn dialog(&self, title: &'static str, width: f32, content: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
-        let colors = palette(cx);
-        let close = |this: &mut Self, cx: &mut Context<Self>| {
+    fn trash_frame(&self, title: &'static str, width: f32, content: Div, cx: &mut Context<Self>) -> AnyElement {
+        let close = cx.listener(|this, _: &(), _, cx| {
             this.close_trash_layer();
             cx.notify();
-        };
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(black().opacity(0.4))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
-            .child(
-                v_flex()
-                    .mx_auto()
-                    .mt(relative(0.1))
-                    .w(px(width))
-                    .px_5()
-                    .pt_4()
-                    .pb_5()
-                    .gap_2()
-                    .rounded(px(12.))
-                    .bg(colors.popover)
-                    .border_1()
-                    .border_color(colors.line)
-                    .shadow_xl()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                            .child(
-                                icon_button(title, IconName::X)
-                                    .on_click(cx.listener(move |this, _, _, cx| close(this, cx))),
-                            ),
-                    )
-                    .child(div().when(width > 500., |el| el.min_h(px(200.))).child(content)),
-            )
-            .into_any_element()
+        });
+        frame(title.into(), width, content, close, cx)
     }
 }

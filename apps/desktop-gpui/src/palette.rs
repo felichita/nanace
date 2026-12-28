@@ -1,4 +1,4 @@
-//! The search palette (⌘K): pages by title, pages by meaning, and actions.
+//! The search palette (⌘F): pages by title, pages by meaning, and actions.
 
 use std::time::Duration;
 
@@ -34,6 +34,8 @@ enum Item {
     Page(PageSummary),
     Hit(SearchHit),
     New(Option<String>),
+    Import,
+    Claude,
     Graph,
 }
 
@@ -69,7 +71,8 @@ impl Palette {
             .map(Item::Page)
             .chain(hits)
             .chain(writable.then(|| Item::New((!query.is_empty()).then_some(query))))
-            .chain([Item::Graph])
+            .chain(writable.then_some(Item::Import))
+            .chain([Item::Claude, Item::Graph])
             .collect()
     }
 }
@@ -162,6 +165,8 @@ impl Desktop {
             Item::Page(page) => self.open(page.id, window, cx),
             Item::Hit(hit) => self.open(hit.context_id, window, cx),
             Item::New(title) => self.new_page(None, title, window, cx),
+            Item::Import => self.open_import(window, cx),
+            Item::Claude => self.open_claude(cx),
             Item::Graph => self.open_graph(None, window, cx),
         }
     }
@@ -180,7 +185,7 @@ impl Desktop {
                     Item::Page(_) if blank => "Recent",
                     Item::Page(_) => "Pages",
                     Item::Hit(_) => "By meaning",
-                    Item::New(_) | Item::Graph => "Actions",
+                    Item::New(_) | Item::Import | Item::Claude | Item::Graph => "Actions",
                 };
                 let first = std::mem::replace(&mut heading, group) != group;
                 let team = |id: &str| session.team(id).map(|t| t.name.clone()).unwrap_or_default();
@@ -232,6 +237,12 @@ impl Desktop {
                                 None => "New page".to_owned(),
                             }))
                     }
+                    Item::Import => line
+                        .child(icon(IconName::BrainCircuit, 16., colors.ink_3))
+                        .child("Import Claude memory"),
+                    Item::Claude => line
+                        .child(icon(IconName::Plug, 16., colors.ink_3))
+                        .child("Connect to Claude"),
                     Item::Graph => line
                         .child(icon(IconName::Network, 16., colors.ink_3))
                         .child("Open graph"),

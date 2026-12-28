@@ -111,7 +111,7 @@ impl Desktop {
                 .into_any_element(),
             Row::Team(t) => {
                 let team = &session.ws.teams[t].0;
-                let (id, for_new) = (team.id.clone(), team.id.clone());
+                let (id, for_new, shown) = (team.id.clone(), team.id.clone(), team.clone());
                 let chevron = if self.collapsed.contains(&team.id) {
                     IconName::ChevronRight
                 } else {
@@ -127,7 +127,9 @@ impl Desktop {
                                 icon_button(("members", ix), IconName::Ellipsis)
                                     .xsmall()
                                     .tooltip("Members")
-                                    .on_click(cx.listener(|this, _, _, cx| this.not_yet("Managing members", cx))),
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_members(shown.clone(), window, cx)
+                                    })),
                             )
                             .when(session.may_write(&team.id), |el| {
                                 el.child(
@@ -243,12 +245,13 @@ impl Desktop {
                 let Some(session) = &session else {
                     return menu;
                 };
-                let later = |label: &'static str, name: IconName, what: &'static str| {
-                    let this = this.clone();
-                    PopupMenuItem::new(label)
-                        .icon(Icon::new(name))
-                        .on_click(move |_, _, cx| this.update(cx, |this, cx| this.not_yet(what, cx)))
-                };
+                let item =
+                    |label: &'static str, name: IconName, open: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                        let this = this.clone();
+                        PopupMenuItem::new(label)
+                            .icon(Icon::new(name))
+                            .on_click(move |_, window, cx| this.update(cx, |this, cx| open(this, window, cx)))
+                    };
                 let menu =
                     session
                         .ws
@@ -266,14 +269,14 @@ impl Desktop {
                         });
                 let this = this.clone();
                 menu.separator()
-                    .item(later("Workspace settings", IconName::Settings2, "Workspace settings"))
-                    .item(later("Connect to Claude", IconName::Plug, "Connecting Claude"))
-                    .item(later(
-                        "Import Claude memory",
-                        IconName::BrainCircuit,
-                        "Importing memory",
-                    ))
-                    .item(later("Delete my account…", IconName::UserX, "Deleting the account"))
+                    .when(session.ws.org.admin, |menu| {
+                        menu.item(item("Workspace settings", IconName::Settings2, Self::open_settings))
+                    })
+                    .item(item("Connect to Claude", IconName::Plug, |this, _, cx| {
+                        this.open_claude(cx)
+                    }))
+                    .item(item("Import Claude memory", IconName::BrainCircuit, Self::open_import))
+                    .item(item("Delete my account…", IconName::UserX, Self::open_delete_account))
                     .item(
                         PopupMenuItem::new("Sign out")
                             .icon(Icon::new(IconName::LogOut))
@@ -315,7 +318,7 @@ impl Desktop {
                         self.nav_row(IconName::Search, "Search", false, cx, |this, window, cx| {
                             this.open_palette(window, cx);
                         })
-                        .child(div().text_size(px(12.)).text_color(colors.ink_3).child("⌘K")),
+                        .child(div().text_size(px(12.)).text_color(colors.ink_3).child("⌘F")),
                     )
                     .child(self.nav_row(
                         IconName::House,
@@ -371,13 +374,13 @@ impl Desktop {
                             "Import Claude memory",
                             false,
                             cx,
-                            |this, _, cx| this.not_yet("Importing memory", cx),
+                            |this, window, cx| this.open_import(window, cx),
                         ))
                     })
                     .when(admin, |el| {
                         el.child(
-                            self.nav_row(IconName::Users, "Workspace settings", false, cx, |this, _, cx| {
-                                this.not_yet("Workspace settings", cx);
+                            self.nav_row(IconName::Users, "Workspace settings", false, cx, |this, window, cx| {
+                                this.open_settings(window, cx);
                             }),
                         )
                     })
@@ -388,11 +391,11 @@ impl Desktop {
                     })
                     .child(
                         self.nav_row(IconName::Plug, "Connect to Claude", false, cx, |this, _, cx| {
-                            this.not_yet("Connecting Claude", cx);
+                            this.open_claude(cx);
                         }),
                     )
                     .child(self.nav_row(IconName::Radio, "Agents (P2P)", false, cx, |this, _, cx| {
-                        this.not_yet("P2P", cx);
+                        this.open_p2p(cx);
                     })),
             )
     }

@@ -67,6 +67,52 @@ impl Desktop {
             .children(rows)
     }
 
+    fn render_tags(&self, editable: bool, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let tags: Vec<AnyElement> = self
+            .tags
+            .iter()
+            .enumerate()
+            .map(|(ix, tag)| {
+                let removed = tag.clone();
+                h_flex()
+                    .gap_1()
+                    .px_2()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(colors.chip)
+                    .text_size(px(13.))
+                    .text_color(colors.ink_2)
+                    .child(tag.clone())
+                    .when(editable, |el| {
+                        el.child(
+                            div()
+                                .id(("remove-tag", ix))
+                                .child(icon(IconName::X, 12., colors.ink_3))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_tag(&removed, window, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        h_flex()
+            .flex_wrap()
+            .px(px(GUTTER))
+            .mt_2()
+            .mb_3()
+            .gap_1()
+            .children(tags)
+            .when(editable, |el| {
+                el.child(
+                    div()
+                        .w(px(120.))
+                        .child(Input::new(&self.new_tag).appearance(false).small().px_1()),
+                )
+            })
+    }
+
     pub fn render_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(page) = &self.page else {
@@ -233,18 +279,7 @@ impl Desktop {
                                         div().py(px(2.)).child(page.title.clone()).into_any_element()
                                     }),
                             )
-                            .child(h_flex().flex_wrap().px(px(GUTTER)).mt_2().mb_3().gap_1().children(
-                                page.tags.iter().map(|tag| {
-                                    div()
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(colors.chip)
-                                        .text_size(px(12.))
-                                        .text_color(colors.ink_2)
-                                        .child(tag.clone())
-                                }),
-                            ))
+                            .child(self.render_tags(editable, cx))
                             .when(!front_matter.is_empty(), |el| {
                                 el.child(
                                     div()
@@ -259,7 +294,19 @@ impl Desktop {
                                         .child(front_matter),
                                 )
                             })
-                            .child(BlockEditor::new(&self.editor).px(px(GUTTER)))
+                            .child(
+                                // The editor itself follows links on ⌘-click only.
+                                div()
+                                    .id("page-links")
+                                    // It also keeps the clicks to itself.
+                                    .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                        this.pressed = Some(event.position);
+                                    }))
+                                    .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                                        this.click_page_link(event, window, cx);
+                                    }))
+                                    .child(BlockEditor::new(&self.editor).px(px(GUTTER))),
+                            )
                             .child(
                                 h_flex()
                                     .items_start()

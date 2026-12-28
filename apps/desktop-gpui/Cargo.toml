@@ -14,11 +14,19 @@ description = "GPUI prototype of the nanace desktop app"
 driver = ["gpui-kit/driver"]
 
 [dependencies]
+base64 = "0.22"
+getrandom = "0.3"
 gpui-kit = "1.2"
 gpui-kit-markdown-editor = "0.7"
 jiff = "1.1"
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
 nanace-core = { path = "../../crates/nanace-core" }
+# The daemon's local IPC client only: no daemon code, no libp2p.
+nanace-p2p = { path = "../../crates/nanace-p2p", default-features = false }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 ureq = { version = "3", features = ["json"] }
+url = "2"
