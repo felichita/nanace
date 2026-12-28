@@ -385,6 +385,26 @@ fn item(record: &Incoming) -> InboxItem {
     }
 }
 
+/// Why a message from the network was not taken.
+enum NotTaken {
+    /// For good: the sender is told and does not send it again.
+    Rejected(RejectReason),
+    /// The registry could not be asked, so nothing is decided.
+    Unchecked,
+}
+
+impl From<RejectReason> for NotTaken {
+    fn from(reason: RejectReason) -> Self {
+        Self::Rejected(reason)
+    }
+}
+
+impl From<RegistryError> for NotTaken {
+    fn from(_: RegistryError) -> Self {
+        Self::Unchecked
+    }
+}
+
 fn retry_delay(attempts: u32) -> i64 {
     (1_i64 << attempts.min(6)).min(MAX_RETRY_DELAY_SECS)
 }
@@ -538,21 +558,20 @@ impl Daemon {
     }
 
     /// Whether the registry still vouches for the other side of an exchange:
-    /// its peer is bound to the same user and present in the team. A registry
-    /// failure is a no.
-    async fn still_vouched(&self, party: &Party, team_id: Uuid) -> bool {
-        self.lookup(&party.peer_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|info| info.user_id == party.user_id && info.role_in(team_id).is_some())
+    /// its peer is bound to the same user and present in the team.
+    async fn still_vouched(&self, party: &Party, team_id: Uuid) -> Result<bool, RegistryError> {
+        Ok(self
+            .lookup(&party.peer_id)
+            .await?
+            .is_some_and(|info| info.user_id == party.user_id && info.role_in(team_id).is_some()))
     }
 
     /// Sends a queued message, unless its receiver was revoked or left the
     /// team since it was queued. That looks the same as being offline for a
     /// while, so the message is not given up but tried again until its deadline.
+    /// So is one whose receiver cannot be checked now.
     async fn deliver(&self, to: &Party, team_id: Uuid, addrs: &[String], wire: Wire) -> Result<Ack, TransportError> {
-        if !self.still_vouched(to, team_id).await {
+        if !self.still_vouched(to, team_id).await.unwrap_or(false) {
             return Err(TransportError::Unreachable(
                 "the registry does not vouch for the peer".to_owned(),
             ));
@@ -892,21 +911,22 @@ impl Daemon {
     // ----- receiving ------------------------------------------------------
 
     /// A message from the network. `from_peer` is the peer the connection
-    /// authenticated, which the message must agree with.
-    pub async fn handle_wire(self: &Arc<Self>, from_peer: &str, wire: Wire) -> Ack {
-        match wire {
-            Wire::Request(signed) => match self.receive_request(from_peer, signed).await {
-                Ok(()) => Ack::Accepted,
-                Err(reason) => Ack::Rejected(reason),
-            },
-            Wire::Answer(signed) => match self.receive_answer(from_peer, signed).await {
-                Ok(()) => Ack::Accepted,
-                Err(reason) => Ack::Rejected(reason),
-            },
+    /// authenticated, which the message must agree with. `None` means it could
+    /// not be checked now: it must stay unacknowledged, so the sender keeps it
+    /// and tries again. A rejection would be final.
+    pub async fn handle_wire(self: &Arc<Self>, from_peer: &str, wire: Wire) -> Option<Ack> {
+        let received = match wire {
+            Wire::Request(signed) => self.receive_request(from_peer, signed).await,
+            Wire::Answer(signed) => self.receive_answer(from_peer, signed).await,
+        };
+        match received {
+            Ok(()) => Some(Ack::Accepted),
+            Err(NotTaken::Rejected(reason)) => Some(Ack::Rejected(reason)),
+            Err(NotTaken::Unchecked) => None,
         }
     }
 
-    async fn receive_request(self: &Arc<Self>, from_peer: &str, signed: Signed) -> Result<(), RejectReason> {
+    async fn receive_request(self: &Arc<Self>, from_peer: &str, signed: Signed) -> Result<(), NotTaken> {
         // 1. A request signed by the peer on the other end, addressed to us.
         let opened = open_request(&signed).ok_or(RejectReason::Invalid)?;
         let header = &opened.header;
@@ -917,7 +937,7 @@ impl Daemon {
             || p2p::trace_id(&header.trace_id).is_err()
             || header.refs.len() > MAX_REFS
         {
-            return Err(RejectReason::Invalid);
+            return Err(RejectReason::Invalid.into());
         }
         // 2. Alive, and not seen before.
         let now = self.now();
@@ -929,43 +949,39 @@ impl Daemon {
             || header.deadline <= now
             || header.deadline - header.sent_at > MAX_REQUEST_TTL_SECS
         {
-            return Err(RejectReason::Replay);
+            return Err(RejectReason::Replay.into());
         }
         // 3. The registry agrees about who the sender is and that we share
-        //    this team. A registry failure refuses for now; the sender retries.
+        //    this team. On a registry failure the sender tries again.
         let sender = self
             .lookup(from_peer)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .filter(|info| info.user_id == header.from.user_id)
             .ok_or(RejectReason::Invalid)?;
         let sender_role = sender.role_in(header.team_id).ok_or(RejectReason::Policy)?;
         // 4. Our own, current policy for the team.
         let team = self
             .policy(header.org_id, header.team_id)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .ok_or(RejectReason::Policy)?;
         let limits = &team.policy.limits;
 
         let mut state = self.state.lock().await;
         if state.me.user_id != header.to.user_id {
-            return Err(RejectReason::Invalid);
+            return Err(RejectReason::Invalid.into());
         }
         if state.seen.contains_key(&header.request_id) {
-            return Err(RejectReason::Replay);
+            return Err(RejectReason::Replay.into());
         }
         let my_role = state.me.role_in(header.team_id).ok_or(RejectReason::Policy)?;
         if !team.policy.allows_call(sender_role, my_role, header.kind) {
-            return Err(RejectReason::Policy);
+            return Err(RejectReason::Policy.into());
         }
         if signed.body.len() > limits.max_message_bytes as usize {
-            return Err(RejectReason::Size);
+            return Err(RejectReason::Size.into());
         }
         if header.hop >= limits.max_hops {
-            return Err(RejectReason::Hops);
+            return Err(RejectReason::Hops.into());
         }
         let rate = state
             .rates
@@ -976,15 +992,15 @@ impl Daemon {
         }
         rate.1 += 1;
         if rate.1 > limits.rate_per_peer_per_min {
-            return Err(RejectReason::Rate);
+            return Err(RejectReason::Rate.into());
         }
         // 5. No secrets reach a person or a model.
         if team.scanner.find(&signed.body).is_some() {
-            return Err(RejectReason::Pattern);
+            return Err(RejectReason::Pattern.into());
         }
         // 6. Someone to give it to, and their consent.
         if !state.agents.contains_key(&header.to.agent_label) {
-            return Err(RejectReason::NoAgent);
+            return Err(RejectReason::NoAgent.into());
         }
         let trusted = state
             .settings
@@ -994,7 +1010,7 @@ impl Daemon {
             .and_then(|t| t.trusted.get(&header.from.user_id))
             .is_some_and(|until| *until > now);
         let (in_state, consent) = match self.effective_mode(&state, header.team_id, Some(&team.policy)) {
-            AcceptMode::Off => return Err(RejectReason::Consent),
+            AcceptMode::Off => return Err(RejectReason::Consent.into()),
             AcceptMode::Team => (InState::Inbox, Some(Consent::Auto)),
             AcceptMode::Trusted if trusted => (InState::Inbox, Some(Consent::Auto)),
             AcceptMode::Ask | AcceptMode::Trusted => (InState::PendingConsent, None),
@@ -1021,7 +1037,7 @@ impl Daemon {
             || (in_state == InState::PendingConsent
                 && (asking >= MAX_PENDING_CONSENT || asking_sender >= MAX_PENDING_CONSENT_PER_SENDER))
         {
-            return Err(RejectReason::Rate);
+            return Err(RejectReason::Rate.into());
         }
         let record = Incoming {
             hash: opened.hash,
@@ -1373,7 +1389,7 @@ impl Daemon {
         self.notify(Notice::Activity);
     }
 
-    async fn receive_answer(&self, from_peer: &str, signed: Signed) -> Result<(), RejectReason> {
+    async fn receive_answer(&self, from_peer: &str, signed: Signed) -> Result<(), NotTaken> {
         // Only the request id is read before the signature is checked.
         #[derive(Deserialize)]
         struct IdOnly {
@@ -1394,7 +1410,7 @@ impl Daemon {
                 .filter(|o| o.header.to.peer_id == from_peer)
                 .ok_or(RejectReason::Invalid)?;
             if record.state.finished() {
-                return Err(RejectReason::Replay);
+                return Err(RejectReason::Replay.into());
             }
             (
                 OpenedRequest {
@@ -1409,8 +1425,8 @@ impl Daemon {
         // The registry still vouches for the answering peer: bound to the
         // user the request went to and present in the team. A revoked peer's
         // answer is refused; on a registry failure it is sent again.
-        if !self.still_vouched(&opened.header.to, team_id).await {
-            return Err(RejectReason::Invalid);
+        if !self.still_vouched(&opened.header.to, team_id).await? {
+            return Err(RejectReason::Invalid.into());
         }
         // The answer is scanned before a model sees it; a blocked answer is
         // recorded as answered with its text dropped.
