@@ -220,37 +220,57 @@ pub async fn record_embedding_model(pool: &PgPool, model_key: &str) -> Result<()
 }
 
 /// Upgrade 1: contexts created before `context_links` existed only got their
-/// links on their next edit. Stores them now. Links are written under RLS as a
-/// writer of the team; teams without one are reported.
+/// links on their next edit. Stores them now. Links are written under RLS as an
+/// admin of the team, who may also write its protected pages, or else a writer;
+/// teams without either are reported.
 async fn backfill_wiki_links(pool: &PgPool) -> anyhow::Result<serde_json::Value> {
     let teams: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT t.org_id, t.id, (SELECT m.user_id FROM team_members m \
                                  WHERE m.team_id = t.id AND m.role IN ('writer', 'admin') \
-                                 ORDER BY m.user_id LIMIT 1) \
+                                 ORDER BY m.role = 'admin' DESC, m.user_id LIMIT 1) \
          FROM teams t ORDER BY t.org_id, t.id",
     )
     .fetch_all(pool)
     .await?;
-    let (mut contexts, mut skipped_teams) = (0, 0);
+    let (mut contexts, mut skipped_contexts, mut skipped_teams) = (0, 0, 0);
     for (org_id, team_id, writer) in teams {
         let Some(writer) = writer else {
             skipped_teams += 1;
             continue;
         };
         let mut tx = db::scoped_tx(pool, org_id, writer).await?;
-        let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, content FROM contexts WHERE team_id = $1")
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM contexts WHERE team_id = $1")
             .bind(team_id)
             .fetch_all(&mut *tx)
             .await?;
-        for (context_id, content) in &rows {
-            replace_links(&mut tx, org_id, *context_id, content)
+        tx.commit().await?;
+        // One transaction per context, which locks the context before its
+        // links like every other writer does. Holding several contexts at once
+        // could deadlock with requests served by another replica.
+        for context_id in ids {
+            let mut tx = db::scoped_tx(pool, org_id, writer).await?;
+            let content: Option<String> = sqlx::query_scalar("SELECT content FROM contexts WHERE id = $1 FOR UPDATE")
+                .bind(context_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            // Deleted meanwhile, or a page the writer may not change: under
+            // RLS, FOR UPDATE does not return it.
+            let Some(content) = content else {
+                skipped_contexts += 1;
+                continue;
+            };
+            replace_links(&mut tx, org_id, context_id, &content)
                 .await
                 .map_err(|err| anyhow::anyhow!("storing links of context {context_id} failed: {err}"))?;
+            tx.commit().await?;
+            contexts += 1;
         }
-        tx.commit().await?;
-        contexts += rows.len();
     }
-    Ok(serde_json::json!({ "contexts": contexts, "skipped_teams": skipped_teams }))
+    Ok(serde_json::json!({
+        "contexts": contexts,
+        "skipped_contexts": skipped_contexts,
+        "skipped_teams": skipped_teams,
+    }))
 }
 
 #[cfg(test)]

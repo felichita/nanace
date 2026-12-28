@@ -467,8 +467,11 @@ impl Loop {
                 };
                 // The daemon may consult the registry; never block the swarm.
                 tokio::spawn(async move {
-                    let ack = daemon.handle_wire(&peer.to_string(), request).await;
-                    let _ = commands.send(Command::Acked(kind, channel, ack)).await;
+                    // Dropping the channel fails the delivery on the other
+                    // side, which then tries again.
+                    if let Some(ack) = daemon.handle_wire(&peer.to_string(), request).await {
+                        let _ = commands.send(Command::Acked(kind, channel, ack)).await;
+                    }
                 });
             }
             request_response::Event::Message {

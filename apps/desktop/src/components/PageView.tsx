@@ -6,6 +6,7 @@ import { useLocation } from "wouter";
 import { blocksToMarkdown, PageLinkContext, type Editor, type PageLinkResolver } from "../editor/schema";
 import { PageEditor } from "../editor/PageEditor";
 import { api, ApiError, canWrite, type Context, type LinkedContext } from "../lib/api";
+import { joinFrontMatter, splitFrontMatter } from "../lib/frontMatter";
 import { canEditPage, isProtectedTitle, PROTECTED_NOTE } from "../lib/protected";
 import { useLayout } from "../lib/layout";
 import { useWorkspace } from "../lib/workspace";
@@ -181,6 +182,9 @@ export function PageView({ id }: { id: string }) {
 
   const editorRef = useRef<Editor | null>(null);
   const saved = useRef<Saved | null>(null);
+  // What the editor makes of the saved content. BlockNote reformats markdown, so
+  // edits are detected against this; else viewing a page would rewrite it.
+  const savedMarkdown = useRef("");
   const titleRef = useRef(title);
   const tagsRef = useRef(tags);
   titleRef.current = title;
@@ -212,9 +216,13 @@ export function PageView({ id }: { id: string }) {
     const base = saved.current;
     const editor = editorRef.current;
     if (!base || !editor || blocked.current || !editable) return;
+    const markdown = blocksToMarkdown(editor);
     const next = {
       title: titleRef.current.trim() || "Untitled",
-      content: blocksToMarkdown(editor),
+      content:
+        markdown === savedMarkdown.current
+          ? base.content
+          : joinFrontMatter(splitFrontMatter(base.content).frontMatter, markdown),
       tags: tagsRef.current,
     };
     if (next.title === base.title && next.content === base.content && sameTags(next.tags, base.tags)) return;
@@ -230,6 +238,7 @@ export function PageView({ id }: { id: string }) {
       try {
         const updated = await api.updateContext(orgId, id, { ...next, base_updated_at: base.updatedAt });
         saved.current = { ...next, tags: updated.tags, updatedAt: updated.updated_at };
+        savedMarkdown.current = markdown;
         client.setQueryData<Context>(["page", orgId, id], updated);
         setSave({ kind: "saved", at: updated.updated_at });
         if (next.title !== base.title) ws.refreshPages(updated.team_id);
@@ -273,6 +282,7 @@ export function PageView({ id }: { id: string }) {
 
   const onReady = useCallback((editor: Editor) => {
     editorRef.current = editor;
+    savedMarkdown.current = blocksToMarkdown(editor);
   }, []);
 
   if (pageQuery.isLoading) {
@@ -296,6 +306,8 @@ export function PageView({ id }: { id: string }) {
       </div>
     );
   }
+
+  const { frontMatter, body } = splitFrontMatter(page.content);
 
   const status =
     save.kind === "saving"
@@ -408,10 +420,18 @@ export function PageView({ id }: { id: string }) {
               }}
             />
           </div>
+          {frontMatter && (
+            <pre
+              title="Front matter, kept as it is"
+              className="mx-[54px] mb-4 overflow-x-auto rounded-md bg-chip px-3 py-2 text-xs text-ink-2"
+            >
+              {frontMatter.trim()}
+            </pre>
+          )}
           <PageLinkContext.Provider value={resolver}>
             <PageEditor
               key={`${id}:${editorKey}`}
-              markdown={page.content}
+              markdown={body}
               editable={editable}
               onChange={schedule}
               onReady={onReady}

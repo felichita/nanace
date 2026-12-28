@@ -1295,7 +1295,8 @@ async fn app_upgrades_backfill_links_and_report_status() {
     let c = Client {
         app: test::init_service(App::new().app_data(state).configure(api::configure)).await,
     };
-    let alice = c.login(&email("alice")).await;
+    let alice_email = email("alice");
+    let alice = c.login(&alice_email).await;
     let alice_id: Uuid = c.ok("GET", "/api/v1/me", &alice, None, StatusCode::OK).await["user_id"]
         .as_str()
         .unwrap()
@@ -1323,7 +1324,11 @@ async fn app_upgrades_backfill_links_and_report_status() {
         .await;
     let team = team["id"].as_str().unwrap();
     let mut ids = Vec::new();
-    for (title, content) in [("Alpha", "see [[Beta]]"), ("Beta", "plain")] {
+    for (title, content) in [
+        ("Alpha", "see [[Beta]]"),
+        ("Beta", "see [[Missing]]"),
+        ("Wiki: Index", "see [[Alpha]]"),
+    ] {
         let page = c
             .ok(
                 "POST",
@@ -1341,7 +1346,34 @@ async fn app_upgrades_backfill_links_and_report_status() {
         let alice = alice.clone();
         async move { edge_set(&c.ok("GET", &uri, &alice, None, StatusCode::OK).await, "link") }
     };
-    assert_eq!(links().await.len(), 1);
+    let mut expected = vec![(ids[0].clone(), ids[1].clone()), (ids[2].clone(), ids[0].clone())];
+    expected.sort();
+    assert_eq!(links().await, expected);
+
+    // The team also has a plain writer, who may not write the links of the
+    // `Wiki:` page. Give that role to whoever has the lower user id.
+    let bob_email = email("bob");
+    let bob = c.login(&bob_email).await;
+    let bob_id: Uuid = c.ok("GET", "/api/v1/me", &bob, None, StatusCode::OK).await["user_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let roles = if bob_id < alice_id {
+        vec![(&bob_email, "writer")]
+    } else {
+        vec![(&bob_email, "admin"), (&alice_email, "writer")]
+    };
+    for (member, role) in roles {
+        c.ok(
+            "PUT",
+            &format!("{base}/teams/{team}/members"),
+            &alice,
+            Some(json!({ "email": member, "role": role })),
+            StatusCode::OK,
+        )
+        .await;
+    }
 
     // A context from before links existed: its links were never stored.
     let mut tx = db::scoped_tx(&pool, org_id, alice_id).await.unwrap();
@@ -1351,7 +1383,7 @@ async fn app_upgrades_backfill_links_and_report_status() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(links().await.is_empty());
+    assert_eq!(links().await, vec![(ids[2].clone(), ids[0].clone())]);
 
     sqlx::query("DELETE FROM app_upgrades WHERE version = 1")
         .execute(&pool)
@@ -1361,10 +1393,28 @@ async fn app_upgrades_backfill_links_and_report_status() {
     assert_eq!(status.pending_upgrades, vec![1]);
     assert!(status.pending_migrations.is_empty() && !status.is_newer());
 
-    let report = upgrades::run(&pool, &vectors, &embedder).await.unwrap();
+    // Someone locks Beta, then Alpha, while the upgrade walks the pages the
+    // other way round: neither may end in a deadlock.
+    let lock = "SELECT id FROM contexts WHERE id = $1 FOR UPDATE";
+    let mut other = db::scoped_tx(&pool, org_id, alice_id).await.unwrap();
+    sqlx::query(lock)
+        .bind(ids[1].parse::<Uuid>().unwrap())
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    let (report, ()) = tokio::join!(upgrades::run(&pool, &vectors, &embedder), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        sqlx::query(lock)
+            .bind(ids[0].parse::<Uuid>().unwrap())
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+        other.commit().await.unwrap();
+    });
+    let report = report.unwrap();
     assert_eq!(report.upgrades, vec![1]);
     assert!(!report.reindexed);
-    assert_eq!(links().await, vec![(ids[0].clone(), ids[1].clone())]);
+    assert_eq!(links().await, expected);
     assert!(upgrades::status(&pool, model_key).await.unwrap().is_current());
     // Applied once: a second run does nothing.
     assert!(
