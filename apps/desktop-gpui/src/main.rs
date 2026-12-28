@@ -8,79 +8,103 @@
 //! at startup and `NANACE_PROTOTYPE_PAGE` opens that page id after 12 seconds.
 
 mod api;
+mod force;
+mod graph;
+mod home;
+mod page;
+mod palette;
+mod sidebar;
+mod trash;
+mod ui;
 mod wiki;
 
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use markdown_editor::{BlockEditor, BlockEditorEvent, BlockEditorState, EditorToolbar, ImagePolicy};
+use markdown_editor::{BlockEditorEvent, BlockEditorState, ImagePolicy};
 use nanace_core::validate::is_protected_title;
 
-use api::{ApiError, Client, Page, PageSummary, Workspace};
+use api::{ApiError, Client, Links, Page, PageSummary, Team, Workspace};
+use graph::{GraphView, OpenPage};
+use palette::Palette;
+use trash::Trash;
 
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
 const SAVE_DELAY: Duration = Duration::from_millis(700);
 const MEASURED_PAGE_DELAY: Duration = Duration::from_secs(12);
-
-/// A line of the page tree.
-#[derive(Clone)]
-enum Row {
-    Team(SharedString),
-    Page(PageSummary),
-}
+const TOAST_TIME: Duration = Duration::from_secs(6);
+const READ_ONLY: &str = "This window is read-only: it shows your real workspace";
 
 struct Session {
     client: Client,
-    org_id: String,
-    org_name: SharedString,
-    roles: Vec<(String, String)>,
-    rows: Vec<Row>,
+    ws: Workspace,
 }
 
 impl Session {
-    fn new(client: Client, ws: Workspace) -> Self {
-        let mut rows = Vec::new();
-        let mut roles = Vec::new();
-        for (team, pages) in ws.teams {
-            rows.push(Row::Team(team.name.into()));
-            roles.push((team.id, team.my_role.unwrap_or_default()));
-            rows.extend(pages.into_iter().map(Row::Page));
-        }
-        Self {
-            client,
-            org_id: ws.org_id,
-            org_name: ws.org_name.into(),
-            roles,
-            rows,
-        }
+    fn org(&self) -> &str {
+        &self.ws.org.id
     }
 
+    fn pages(&self) -> impl Iterator<Item = &PageSummary> {
+        self.ws.teams.iter().flat_map(|(_, pages)| pages)
+    }
+
+    fn page(&self, id: &str) -> Option<&PageSummary> {
+        self.pages().find(|p| p.id == id)
+    }
+
+    fn team(&self, id: &str) -> Option<&Team> {
+        self.ws.teams.iter().map(|(team, _)| team).find(|t| t.id == id)
+    }
+
+    /// For duplicate titles, the most recent page wins.
     fn page_by_title(&self, title: &str) -> Option<String> {
-        self.rows.iter().find_map(|row| match row {
-            Row::Page(p) if p.title.to_lowercase() == title.to_lowercase() => Some(p.id.clone()),
-            _ => None,
-        })
+        let title = title.trim().to_lowercase();
+        self.pages()
+            .filter(|p| p.title.to_lowercase() == title)
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .map(|p| p.id.clone())
+    }
+
+    /// Whether the user's role lets them add and delete pages in the team.
+    fn may_write(&self, team_id: &str) -> bool {
+        self.team(team_id)
+            .is_some_and(|t| matches!(t.my_role.as_deref(), Some("writer" | "admin")))
     }
 
     /// The same rule as the server: writers edit, only admins touch
     /// `Policy:` and `Wiki:` pages.
-    fn may_edit(&self, team_id: &str, title: &str) -> bool {
-        if self.client.readonly {
-            return false;
-        }
-        match self.roles.iter().find(|(id, _)| id == team_id) {
-            Some((_, role)) if role == "admin" => true,
-            Some((_, role)) if role == "writer" => !is_protected_title(title),
-            _ => false,
-        }
+    fn may_change(&self, team_id: &str, title: &str) -> bool {
+        self.may_write(team_id)
+            && (!is_protected_title(title)
+                || self
+                    .team(team_id)
+                    .is_some_and(|t| t.my_role.as_deref() == Some("admin")))
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Home,
+    Graph,
+    Page,
+}
+
+enum ToastAction {
+    Restore(String),
+}
+
+struct Toast {
+    message: SharedString,
+    action: Option<ToastAction>,
 }
 
 enum Status {
@@ -92,15 +116,27 @@ enum Status {
     Failed(SharedString),
 }
 
-struct App {
+struct Desktop {
     server: Entity<InputState>,
     email: Entity<InputState>,
     sign_in_error: Option<SharedString>,
     signing_in: bool,
     session: Option<Arc<Session>>,
 
+    route: Route,
+    sidebar_open: bool,
+    sidebar_width: f32,
+    resizing: bool,
+    collapsed: HashSet<String>,
+    graph: Option<(Entity<GraphView>, Subscription)>,
+    palette: Option<Palette>,
+    trash: Option<Trash>,
+    toast: Option<Toast>,
+    toast_timer: Option<Task<()>>,
+
     /// The open page as the server last returned it.
     page: Option<Page>,
+    links: Links,
     /// The editor's own rendering of `page.content`. Edits are detected against
     /// it, so opening a page never saves the editor's normalized markdown.
     baseline: String,
@@ -114,7 +150,7 @@ struct App {
     _subscriptions: Vec<Subscription>,
 }
 
-impl App {
+impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let server_url = std::env::var("NANACE_API_URL").unwrap_or_else(|_| DEFAULT_SERVER_URL.to_owned());
         let auto_email = std::env::var("NANACE_PROTOTYPE_EMAIL").ok();
@@ -132,7 +168,17 @@ impl App {
             state.set_scroll_handle(scroll.clone());
             state
         });
+        let this = cx.weak_entity();
         let subscriptions = vec![
+            cx.observe_window_appearance(window, |_, window, cx| ui::apply_theme(window, cx)),
+            cx.intercept_keystrokes(move |event, window, cx| {
+                this.update(cx, |this, cx| {
+                    if this.on_key(&event.keystroke, window, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .ok();
+            }),
             cx.subscribe_in(&email, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.sign_in(window, cx);
@@ -159,7 +205,18 @@ impl App {
             sign_in_error: None,
             signing_in: false,
             session: None,
+            route: Route::Home,
+            sidebar_open: true,
+            sidebar_width: 248.,
+            resizing: false,
+            collapsed: HashSet::new(),
+            graph: None,
+            palette: None,
+            trash: None,
+            toast: None,
+            toast_timer: None,
             page: None,
+            links: Links::default(),
             baseline: String::new(),
             title,
             editor,
@@ -197,8 +254,8 @@ impl App {
             } else {
                 Client::dev_login(&server, &email)?
             };
-            let workspace = client.workspace()?;
-            Ok::<_, ApiError>(Session::new(client, workspace))
+            let ws = client.workspace(None)?;
+            Ok::<_, ApiError>(Session { client, ws })
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
@@ -217,13 +274,13 @@ impl App {
 
     fn may_edit(&self) -> bool {
         match (&self.session, &self.page) {
-            (Some(session), Some(page)) => session.may_edit(&page.team_id, &page.title),
+            (Some(session), Some(page)) => !session.client.readonly && session.may_change(&page.team_id, &page.title),
             _ => false,
         }
     }
 
     /// The edited title and content, if they differ from the saved page.
-    fn unsaved(&self, cx: &gpui_kit::App) -> Option<(String, String)> {
+    fn unsaved(&self, cx: &App) -> Option<(String, String)> {
         let page = self.page.as_ref()?;
         if !self.may_edit() {
             return None;
@@ -234,18 +291,28 @@ impl App {
         let content = if edited == self.baseline {
             page.content.clone()
         } else {
-            edited
+            let (front_matter, _) = wiki::split_front_matter(&page.content);
+            let gap = if front_matter.is_empty() || front_matter.ends_with('\n') {
+                ""
+            } else {
+                "\n\n"
+            };
+            format!("{front_matter}{gap}{edited}")
         };
         (title != page.title || content != page.content).then_some((title, content))
     }
 
-    fn markdown(&self, cx: &gpui_kit::App) -> String {
+    fn markdown(&self, cx: &App) -> String {
         wiki::unlink_pages(&self.editor.read(cx).source())
     }
 
     fn open(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.route = Route::Page;
+        cx.notify();
         if matches!(self.status, Status::Saving) || self.unsaved(cx).is_some() {
-            if !matches!(self.status, Status::Failed(_)) {
+            if matches!(self.status, Status::Failed(_)) {
+                self.show_toast("Your latest edits here were not saved yet", None, cx);
+            } else {
                 self.open_next = Some(id);
                 self.save(window, cx);
             }
@@ -263,25 +330,30 @@ impl App {
         self.open_next = None;
         self.status = Status::Loading;
         self.page = None;
+        self.links = Links::default();
         cx.notify();
-        let request = cx
-            .background_executor()
-            .spawn(async move { session.client.page(&session.org_id, &id) });
+        let request = cx.background_executor().spawn(async move {
+            let page = session.client.page(session.org(), &id)?;
+            // The page is still worth showing without them.
+            let links = session.client.links(session.org(), &id).unwrap_or_default();
+            Ok::<_, ApiError>((page, links))
+        });
         // Kept in `save_timer` so that opening another page cancels this one.
         self.save_timer = Some(cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(page) => {
+                    Ok((page, links)) => {
                         this.title
                             .update(cx, |s, cx| s.set_value(page.title.clone(), window, cx));
-                        let source = wiki::link_pages(&page.content);
+                        let source = wiki::link_pages(wiki::split_front_matter(&page.content).1);
                         if let Err(err) = this.editor.update(cx, |s, cx| s.set_source(&source, cx)) {
                             this.status = Status::Failed(err);
                             cx.notify();
                             return;
                         }
                         this.page = Some(page);
+                        this.links = links;
                         this.baseline = this.markdown(cx);
                         this.status = Status::Idle;
                         let readonly = !this.may_edit();
@@ -315,7 +387,7 @@ impl App {
         else {
             return;
         };
-        if !session.may_edit(&base.team_id, &title) {
+        if !session.may_change(&base.team_id, &title) {
             self.open_next = None;
             self.status = Status::Failed("only the teamspace owner can use this title".into());
             cx.notify();
@@ -326,14 +398,18 @@ impl App {
         let sent = self.markdown(cx);
         let request = cx
             .background_executor()
-            .spawn(async move { session.client.save(&session.org_id, &base, &title, &content) });
+            .spawn(async move { session.client.save(session.org(), &base, &title, &content) });
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(page) => {
+                        let renamed = this.page.as_ref().is_some_and(|p| p.title != page.title);
                         this.page = Some(page);
                         this.baseline = sent;
+                        if renamed {
+                            this.refresh(cx);
+                        }
                         this.status = Status::Saved;
                         // Edits typed while the request was in flight.
                         if this.unsaved(cx).is_some() {
@@ -356,12 +432,267 @@ impl App {
 
     fn follow_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(title) = wiki::page_title(url) {
-            if let Some(id) = self.session.as_ref().and_then(|s| s.page_by_title(&title)) {
-                self.open(id, window, cx);
+            match self.session.as_ref().and_then(|s| s.page_by_title(&title)) {
+                Some(id) => self.open(id, window, cx),
+                None => self.show_toast(format!("There is no page “{title}” yet"), None, cx),
             }
         } else if ["https://", "http://", "mailto:"].iter().any(|s| url.starts_with(s)) {
             cx.open_url(url);
         }
+    }
+
+    // ----- the workspace --------------------------------------------------
+
+    /// Reloads teams and page lists, as after a page was added or renamed.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(org) = self.session.as_ref().map(|s| s.org().to_owned()) {
+            self.load_org(org, cx);
+        }
+    }
+
+    fn load_org(&mut self, org: String, cx: &mut Context<Self>) {
+        let Some(client) = self.session.as_ref().map(|s| s.client.clone()) else {
+            return;
+        };
+        let request = cx.background_executor().spawn(async move {
+            let ws = client.workspace(Some(&org))?;
+            Ok::<_, ApiError>(Session { client, ws })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| match result {
+                // Signed out meanwhile: do not bring the session back.
+                Ok(session) if this.session.is_some() => {
+                    this.session = Some(Arc::new(session));
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(err) => this.show_toast(format!("Could not load pages: {err}"), None, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn switch_org(&mut self, org: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unsaved(cx).is_some() || matches!(self.status, Status::Saving) {
+            self.save(window, cx);
+            self.show_toast("Saving your edits first; try again in a moment", None, cx);
+            return;
+        }
+        self.close_page();
+        self.graph = None;
+        self.route = Route::Home;
+        self.load_org(org, cx);
+        cx.notify();
+    }
+
+    fn close_page(&mut self) {
+        self.page = None;
+        self.links = Links::default();
+        self.save_timer = None;
+        self.open_next = None;
+        self.status = Status::Idle;
+    }
+
+    /// Leaves the page, if one is open, and saves its edits.
+    fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unsaved(cx).is_some() && !matches!(self.status, Status::Failed(_)) {
+            self.save(window, cx);
+        }
+        self.route = route;
+        cx.notify();
+    }
+
+    fn open_graph(&mut self, focus: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let teams = session
+            .ws
+            .teams
+            .iter()
+            .map(|(t, _)| (t.id.clone(), t.name.clone().into()))
+            .collect();
+        let graph = cx.new(|cx| GraphView::new(session.client.clone(), session.org().to_owned(), teams, focus, cx));
+        let subscription = cx.subscribe_in(&graph, window, |this, _, event: &OpenPage, window, cx| {
+            this.open(event.0.clone(), window, cx);
+        });
+        cx.observe(&graph, |_, _, cx| cx.notify()).detach();
+        self.graph = Some((graph, subscription));
+        self.go(Route::Graph, window, cx);
+    }
+
+    /// Tells why nothing happens instead of failing later. True if allowed.
+    fn check_writable(&mut self, cx: &mut Context<Self>) -> bool {
+        let writable = self.session.as_ref().is_some_and(|s| !s.client.readonly);
+        if !writable {
+            self.show_toast(READ_ONLY, None, cx);
+        }
+        writable
+    }
+
+    /// Creates a page in `team`, else in the open page's team, else in the
+    /// first one the user can write to.
+    fn new_page(&mut self, team: Option<String>, title: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.check_writable(cx) {
+            return;
+        }
+        let open = self.page.as_ref().map(|p| p.team_id.clone());
+        let team = team
+            .into_iter()
+            .chain(open)
+            .chain(session.ws.teams.iter().map(|(t, _)| t.id.clone()))
+            .find(|id| session.may_write(id));
+        let Some(team) = team else {
+            self.show_toast("You cannot add pages to any teamspace", None, cx);
+            return;
+        };
+        let title = title.unwrap_or_else(|| "Untitled".to_owned());
+        let request = cx
+            .background_executor()
+            .spawn(async move { session.client.create(session.org(), &team, &title) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(page) => {
+                    this.refresh(cx);
+                    this.open(page.id, window, cx);
+                }
+                Err(err) => this.show_toast(format!("Could not create a page: {err}"), None, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn trash_page(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.check_writable(cx) {
+            return;
+        }
+        // Restoring the page should bring back the latest edits too.
+        if self.page.as_ref().is_some_and(|p| p.id == id)
+            && !matches!(self.status, Status::Failed(_))
+            && (matches!(self.status, Status::Saving) || self.unsaved(cx).is_some())
+        {
+            self.save(window, cx);
+            self.show_toast("Saving your edits first; try again in a moment", None, cx);
+            return;
+        }
+        let title = session.page(&id).map_or_else(|| "page".to_owned(), |p| p.title.clone());
+        let request = cx.background_executor().spawn({
+            let id = id.clone();
+            async move { session.client.delete(session.org(), &id) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, _, cx| match result {
+                Ok(()) => {
+                    if this.page.as_ref().is_some_and(|p| p.id == id) {
+                        this.close_page();
+                        if this.route == Route::Page {
+                            this.route = Route::Home;
+                        }
+                    }
+                    this.refresh(cx);
+                    this.show_toast(format!("Moved “{title}” to Trash"), Some(ToastAction::Restore(id)), cx);
+                }
+                Err(err) => this.show_toast(format!("Could not delete: {err}"), None, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn restore_page(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.check_writable(cx) {
+            return;
+        }
+        let request = cx
+            .background_executor()
+            .spawn(async move { session.client.restore(session.org(), &id) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(page) => {
+                    this.trash = None;
+                    this.refresh(cx);
+                    this.open(page.id, window, cx);
+                }
+                Err(err) => this.show_toast(format!("Could not restore: {err}"), None, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Forgets the session of this window; a saved sign-in of the installed
+    /// app is left alone.
+    fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unsaved(cx).is_some() || matches!(self.status, Status::Saving) {
+            self.save(window, cx);
+            self.show_toast("Saving your edits first; try again in a moment", None, cx);
+            return;
+        }
+        self.close_page();
+        self.session = None;
+        self.graph = None;
+        self.palette = None;
+        self.trash = None;
+        self.toast = None;
+        self.route = Route::Home;
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, message: impl Into<SharedString>, action: Option<ToastAction>, cx: &mut Context<Self>) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            action,
+        });
+        self.toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_TIME).await;
+            this.update(cx, |this, cx| {
+                this.toast = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn not_yet(&mut self, what: &str, cx: &mut Context<Self>) {
+        self.show_toast(format!("{what} is not in the prototype yet"), None, cx);
+    }
+
+    /// Window-wide shortcuts, seen before the focused element. True if used.
+    fn on_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        let command = key.modifiers.secondary(cx) && !key.modifiers.shift && !key.modifiers.alt;
+        match key.key.as_str() {
+            "k" | "p" if command => {
+                if self.palette.take().is_none() {
+                    self.open_palette(window, cx);
+                }
+            }
+            "\\" if command => self.sidebar_open = !self.sidebar_open,
+            "n" if command => self.new_page(None, None, window, cx),
+            _ if self.palette.is_some() => return self.palette_key(key, window, cx),
+            "escape" if self.trash.is_some() => self.close_trash_layer(),
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
     fn render_sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -390,140 +721,157 @@ impl App {
             .into_any_element()
     }
 
-    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(session) = self.session.clone() else {
-            return Vec::new();
-        };
-        let open = self.page.as_ref().map(|p| p.id.as_str());
-        range
-            .map(|ix| {
-                let row = div().id(ix).h(px(30.)).w_full().px_2().flex().items_center().text_sm();
-                match &session.rows[ix] {
-                    Row::Team(name) => row
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(name.clone())
-                        .into_any_element(),
-                    Row::Page(page) => {
-                        let id = page.id.clone();
-                        row.pl_5()
-                            .rounded(cx.theme().radius)
-                            .hover(|s| s.bg(cx.theme().accent))
-                            .when(open == Some(page.id.as_str()), |el| el.bg(cx.theme().accent))
-                            .child(div().truncate().child(page.title.clone()))
-                            .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)))
-                            .into_any_element()
-                    }
-                }
-            })
-            .collect()
-    }
-
-    fn render_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let status = match &self.status {
-            Status::Idle if !self.may_edit() => "Read-only".into(),
-            Status::Idle => SharedString::default(),
-            Status::Loading => "Loading…".into(),
-            Status::Saving => "Saving…".into(),
-            Status::Saved => "Saved".into(),
-            Status::Failed(err) => format!("Not saved: {err}").into(),
-        };
-        let failed = matches!(self.status, Status::Failed(_));
-        let Some(page) = &self.page else {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child(match &self.status {
-                    Status::Failed(err) => err.clone(),
-                    Status::Loading => status,
-                    _ => "Select a page".into(),
-                })
-                .into_any_element();
-        };
-        let id = page.id.clone();
-        let editable = self.may_edit();
-        v_flex()
-            .size_full()
-            .child(
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let toast = self.toast.as_ref()?;
+        let restore = toast.action.as_ref().map(|ToastAction::Restore(id)| id.clone());
+        Some(
+            h_flex().absolute().bottom_5().w_full().justify_center().child(
                 h_flex()
-                    .h(px(44.))
+                    .occlude()
+                    .gap_3()
                     .px_4()
-                    .gap_2()
-                    .justify_end()
-                    .text_sm()
-                    .child(
-                        div()
-                            .text_color(if failed {
-                                cx.theme().danger
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(status),
-                    )
-                    .when(failed, |el| {
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(rgb(0x2f2f2f))
+                    .text_color(white())
+                    .text_size(px(14.))
+                    .shadow_lg()
+                    .child(toast.message.clone())
+                    .when_some(restore, |el, id| {
                         el.child(
-                            Button::new("reload")
-                                .small()
-                                .label("Discard and reload")
-                                .on_click(cx.listener(move |this, _, window, cx| this.load(id.clone(), window, cx))),
+                            div()
+                                .id("undo")
+                                .text_color(rgb(0x7fb6ff))
+                                .child("Undo")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toast = None;
+                                    this.restore_page(id.clone(), window, cx);
+                                })),
                         )
                     }),
+            ),
+        )
+    }
+
+    /// Page header: what is open on the left, actions on the right. Drags the
+    /// window.
+    fn topbar(&self, left: impl IntoElement, right: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+        let closed = !self.sidebar_open;
+        // Room for the macOS window buttons.
+        let inset = if closed { 84. } else { 12. };
+        drag_area(
+            h_flex()
+                .flex_none()
+                .h(px(44.))
+                .pl(px(inset))
+                .pr_3()
+                .gap_2()
+                .text_size(px(14.)),
+        )
+        .when(closed, |el| {
+            el.child(
+                icon_button("open-sidebar", IconName::ChevronsRight)
+                    .tooltip("Open sidebar (⌘\\)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_open = true;
+                        cx.notify();
+                    })),
             )
-            .child(
-                div().px_8().pb_2().child(
-                    Input::new(&self.title)
-                        .appearance(false)
-                        .disabled(!editable)
-                        .h(px(44.))
-                        .text_2xl()
-                        .line_height(relative(1.4))
-                        .font_bold(),
-                ),
-            )
-            .when(editable, |el| {
-                el.child(div().px_8().child(EditorToolbar::new(&self.editor)))
-            })
-            .child(
-                div()
-                    .id("page")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(BlockEditor::new(&self.editor).min_h_full().px_8()),
-            )
+        })
+        .child(h_flex().flex_1().min_w_0().gap_1().child(left))
+        .child(h_flex().flex_none().gap_1().child(right))
+        .into_any_element()
+    }
+
+    fn render_graph(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((graph, _)) = &self.graph else {
+            return div().into_any_element();
+        };
+        let summary = graph.read(cx).summary();
+        let colors = ui::palette(cx);
+        v_flex()
+            .size_full()
+            .child(self.topbar(
+                crumb(IconName::Network, "Graph", cx),
+                div().px_2().text_color(colors.ink_3).child(summary),
+                cx,
+            ))
+            .child(div().flex_1().min_h_0().child(graph.clone()))
             .into_any_element()
     }
 }
 
-impl Render for App {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(session) = self.session.clone() else {
+/// Lets the user move the window by an empty part of `el`.
+fn drag_area(el: Div) -> Div {
+    el.on_mouse_down(MouseButton::Left, |event, window, _| {
+        if event.click_count == 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+    })
+}
+
+fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Button {
+    use gpui_kit::component::Sizable as _;
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(gpui_kit::component::Icon::new(icon))
+}
+
+fn crumb(icon: IconName, label: impl Into<SharedString>, cx: &App) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap_1p5()
+        .px_1p5()
+        .child(ui::icon(icon, 14., ui::palette(cx).ink_2))
+        .child(div().truncate().child(label.into()))
+}
+
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.session.is_none() {
             return self.render_sign_in(cx);
+        }
+        let colors = ui::palette(cx);
+        let main = match self.route {
+            Route::Home => self.render_home(window, cx),
+            Route::Graph => self.render_graph(cx),
+            Route::Page => self.render_page(cx),
         };
         h_flex()
+            .relative()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                v_flex()
-                    .h_full()
-                    .w(px(248.))
-                    .flex_none()
-                    .bg(cx.theme().sidebar)
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .p_2()
-                    .child(div().h(px(34.)).px_2().font_semibold().child(session.org_name.clone()))
-                    .child(
-                        uniform_list("pages", session.rows.len(), cx.processor(Self::render_rows))
-                            .flex_1()
-                            .min_h_0(),
-                    ),
-            )
-            .child(div().h_full().flex_1().min_w_0().child(self.render_page(cx)))
+            .items_start()
+            .bg(colors.surface)
+            .text_color(colors.ink)
+            .text_size(px(14.))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.resizing {
+                    this.resizing = event.dragging();
+                    this.sidebar_width = event.position.x.as_f32().clamp(200., 420.);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.resizing = false))
+            .when(self.sidebar_open, |el| {
+                el.child(self.render_sidebar(cx)).child(
+                    div()
+                        .id("resize-sidebar")
+                        .h_full()
+                        .w(px(4.))
+                        .flex_none()
+                        .border_l_1()
+                        .border_color(colors.line)
+                        .cursor_col_resize()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.resizing = true)),
+                )
+            })
+            .child(div().h_full().flex_1().min_w_0().child(main))
+            .children(self.render_trash(cx))
+            .children(self.render_palette(cx))
+            .children(self.render_toast(cx))
             .into_any_element()
     }
 }
@@ -533,23 +881,30 @@ fn saved_session() -> bool {
 }
 
 fn main() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
-        gpui_kit::init(cx);
-        markdown_editor::init(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("nanace (GPUI prototype)".into()),
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            markdown_editor::init(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("nanace (GPUI prototype)".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.), px(13.))),
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| App::new(window, cx))).detach_and_log_err(cx);
-    });
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                ui::apply_theme(window, cx);
+                cx.new(|cx| Desktop::new(window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
 }

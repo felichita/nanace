@@ -4626,6 +4626,7 @@ version = "0.0.0"
 dependencies = [
  "gpui-kit",
  "gpui-kit-markdown-editor",
+ "jiff 1.1.1",
  "keyring",
  "nanace-core",
  "serde",

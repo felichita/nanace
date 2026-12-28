@@ -30,6 +30,7 @@ impl std::error::Error for ApiError {}
 
 #[derive(Deserialize)]
 struct Me {
+    email: String,
     memberships: Vec<Membership>,
 }
 
@@ -37,6 +38,14 @@ struct Me {
 struct Membership {
     org_id: String,
     org_name: String,
+    org_role: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Org {
+    pub id: String,
+    pub name: String,
+    pub admin: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -49,7 +58,10 @@ pub struct Team {
 #[derive(Clone, Deserialize)]
 pub struct PageSummary {
     pub id: String,
+    pub team_id: String,
     pub title: String,
+    pub tags: Vec<String>,
+    pub updated_at: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -64,9 +76,72 @@ pub struct Page {
 }
 
 pub struct Workspace {
-    pub org_id: String,
-    pub org_name: String,
+    pub email: String,
+    pub orgs: Vec<Org>,
+    /// The open organization, one of `orgs`.
+    pub org: Org,
+    /// The teams the user belongs to, with their pages by title.
     pub teams: Vec<(Team, Vec<PageSummary>)>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct LinkedPage {
+    pub id: String,
+    pub title: String,
+    pub score: Option<f32>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct Links {
+    pub outgoing: Vec<LinkedPage>,
+    pub backlinks: Vec<LinkedPage>,
+    pub related: Vec<LinkedPage>,
+}
+
+#[derive(Deserialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub team_id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Link,
+    Semantic,
+}
+
+#[derive(Deserialize)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    pub kind: EdgeKind,
+    pub score: Option<f32>,
+}
+
+#[derive(Deserialize)]
+pub struct Graph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct SearchHit {
+    pub context_id: String,
+    pub team_id: String,
+    pub title: String,
+    pub snippet: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct TrashItem {
+    pub id: String,
+    pub team_id: String,
+    pub title: String,
+    pub deleted_at: String,
+    pub deleted_by_email: String,
 }
 
 #[derive(Clone)]
@@ -126,25 +201,59 @@ impl Client {
         format!("{}/api/v1{path}", self.server)
     }
 
+    fn bearer(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         read(
             self.agent
                 .get(self.url(path))
-                .header("Authorization", format!("Bearer {}", self.token))
+                .header("Authorization", self.bearer())
                 .call(),
         )
     }
 
-    /// The first organization with the caller's teams and their pages.
-    pub fn workspace(&self) -> Result<Workspace, ApiError> {
+    fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T, ApiError> {
+        read(
+            self.agent
+                .post(self.url(path))
+                .header("Authorization", self.bearer())
+                .send_json(body),
+        )
+    }
+
+    /// Every call that changes something goes through this first.
+    fn writable(&self) -> Result<(), ApiError> {
+        if self.readonly {
+            return Err(ApiError::Transport("this session is read-only".into()));
+        }
+        Ok(())
+    }
+
+    /// Organization `org`, or the first one, with the caller's teams and
+    /// their pages.
+    pub fn workspace(&self, org: Option<&str>) -> Result<Workspace, ApiError> {
         let me: Me = self.get("/me")?;
-        let org = me
-            .memberships
-            .into_iter()
-            .next()
+        let mut orgs: Vec<Org> = Vec::new();
+        for m in me.memberships {
+            if !orgs.iter().any(|o| o.id == m.org_id) {
+                orgs.push(Org {
+                    id: m.org_id,
+                    name: m.org_name,
+                    admin: m.org_role == "admin",
+                });
+            }
+        }
+        orgs.sort_by_cached_key(|o| o.name.to_lowercase());
+        let current = orgs
+            .iter()
+            .find(|o| Some(o.id.as_str()) == org)
+            .or(orgs.first())
+            .cloned()
             .ok_or_else(|| ApiError::Transport("this account is in no workspace yet".into()))?;
         let mut teams = Vec::new();
-        for team in self.get::<Vec<Team>>(&format!("/orgs/{}/teams", org.org_id))? {
+        for team in self.get::<Vec<Team>>(&format!("/orgs/{}/teams", current.id))? {
             if team.my_role.is_none() {
                 continue;
             }
@@ -152,7 +261,7 @@ impl Client {
             loop {
                 let batch: Vec<PageSummary> = self.get(&format!(
                     "/orgs/{}/teams/{}/contexts?limit={PAGE_SIZE}&offset={}",
-                    org.org_id,
+                    current.id,
                     team.id,
                     pages.len()
                 ))?;
@@ -166,8 +275,9 @@ impl Client {
             teams.push((team, pages));
         }
         Ok(Workspace {
-            org_id: org.org_id,
-            org_name: org.org_name,
+            email: me.email,
+            orgs,
+            org: current,
             teams,
         })
     }
@@ -176,14 +286,64 @@ impl Client {
         self.get(&format!("/orgs/{org}/contexts/{id}"))
     }
 
+    pub fn links(&self, org: &str, id: &str) -> Result<Links, ApiError> {
+        self.get(&format!("/orgs/{org}/contexts/{id}/links"))
+    }
+
+    pub fn graph(&self, org: &str, team: Option<&str>, min_score: f32) -> Result<Graph, ApiError> {
+        let team = team.map(|id| format!("&team_id={id}")).unwrap_or_default();
+        self.get(&format!("/orgs/{org}/graph?min_score={min_score:.2}{team}"))
+    }
+
+    pub fn search(&self, org: &str, query: &str) -> Result<Vec<SearchHit>, ApiError> {
+        self.post(&format!("/orgs/{org}/search"), json!({ "query": query, "limit": 8 }))
+    }
+
+    pub fn trash(&self, org: &str) -> Result<Vec<TrashItem>, ApiError> {
+        self.get(&format!("/orgs/{org}/trash"))
+    }
+
+    pub fn create(&self, org: &str, team: &str, title: &str) -> Result<Page, ApiError> {
+        self.writable()?;
+        self.post(
+            &format!("/orgs/{org}/teams/{team}/contexts"),
+            json!({ "title": title, "content": "", "tags": [] }),
+        )
+    }
+
+    /// Moves a page to the trash.
+    pub fn delete(&self, org: &str, id: &str) -> Result<(), ApiError> {
+        self.writable()?;
+        self.remove(&format!("/orgs/{org}/contexts/{id}"))
+    }
+
+    pub fn restore(&self, org: &str, id: &str) -> Result<Page, ApiError> {
+        self.writable()?;
+        self.post(&format!("/orgs/{org}/trash/{id}/restore"), Value::Null)
+    }
+
+    /// Deletes a page in the trash for good.
+    pub fn purge(&self, org: &str, id: &str) -> Result<(), ApiError> {
+        self.writable()?;
+        self.remove(&format!("/orgs/{org}/trash/{id}"))
+    }
+
+    fn remove(&self, path: &str) -> Result<(), ApiError> {
+        check(
+            self.agent
+                .delete(self.url(path))
+                .header("Authorization", self.bearer())
+                .call(),
+        )
+        .map(|_| ())
+    }
+
     pub fn save(&self, org: &str, base: &Page, title: &str, content: &str) -> Result<Page, ApiError> {
-        if self.readonly {
-            return Err(ApiError::Transport("this session is read-only".into()));
-        }
+        self.writable()?;
         read(
             self.agent
                 .put(self.url(&format!("/orgs/{org}/contexts/{}", base.id)))
-                .header("Authorization", format!("Bearer {}", self.token))
+                .header("Authorization", self.bearer())
                 .send_json(json!({
                     "title": title,
                     "content": content,
@@ -194,7 +354,9 @@ impl Client {
     }
 }
 
-fn read<T: DeserializeOwned>(resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<T, ApiError> {
+type Response = ureq::http::Response<ureq::Body>;
+
+fn check(resp: Result<Response, ureq::Error>) -> Result<Response, ApiError> {
     let mut resp = resp.map_err(|err| ApiError::Transport(format!("cannot reach the server: {err}")))?;
     let status = resp.status().as_u16();
     if status == 409 {
@@ -205,7 +367,12 @@ fn read<T: DeserializeOwned>(resp: Result<ureq::http::Response<ureq::Body>, ureq
         let message = body.get("message").and_then(Value::as_str).unwrap_or("request failed");
         return Err(ApiError::Status(status, message.to_owned()));
     }
-    resp.body_mut()
+    Ok(resp)
+}
+
+fn read<T: DeserializeOwned>(resp: Result<Response, ureq::Error>) -> Result<T, ApiError> {
+    check(resp)?
+        .body_mut()
         .read_json()
         .map_err(|err| ApiError::Transport(format!("unexpected response: {err}")))
 }

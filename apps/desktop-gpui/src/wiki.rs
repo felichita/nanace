@@ -3,6 +3,35 @@
 
 const SCHEME: &str = "nanace-page:";
 
+/// Splits off YAML front matter with the blank lines after it. The editor has
+/// no front matter and would turn it into a rule and a heading.
+pub fn split_front_matter(markdown: &str) -> (&str, &str) {
+    let fence = |line: &str| line.trim_end() == "---" && line.starts_with("---");
+    let mut lines = markdown.split_inclusive('\n');
+    // The second line must be a `key:`, so that a page starting with a
+    // horizontal rule is not mistaken for front matter.
+    let key = |line: &str| {
+        line.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\''))
+            && (line.contains(": ") || line.contains(":\t") || line.trim_end_matches(['\r', '\n']).ends_with(':'))
+    };
+    let (Some(first), Some(second)) = (lines.next(), lines.next()) else {
+        return ("", markdown);
+    };
+    if !fence(first) || !key(second) {
+        return ("", markdown);
+    }
+    let mut end = first.len() + second.len();
+    let mut closed = false;
+    for line in lines {
+        if closed && !line.trim().is_empty() {
+            break;
+        }
+        closed |= fence(line);
+        end += line.len();
+    }
+    if closed { markdown.split_at(end) } else { ("", markdown) }
+}
+
 /// Rewrites page links outside code into markdown links the editor can open.
 pub fn link_pages(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
@@ -178,7 +207,7 @@ mod tests {
     }
 
     /// Known losses of the editor, applied once a page with them is edited.
-    /// Front matter and math would need a fix before real use.
+    /// Front matter never reaches it: see [`split_front_matter`].
     #[test]
     fn some_markdown_is_changed_by_the_editor() {
         for (text, saved) in [
@@ -187,6 +216,19 @@ mod tests {
             ("$$\nx^2\n$$", "```\nx^2\n```"),
         ] {
             assert_eq!(through_editor(text).trim_end(), saved);
+        }
+    }
+
+    #[test]
+    fn front_matter_is_split_off_and_a_rule_is_not() {
+        let page = "---\ntitle: x\ntags:\n  - a\n---\n\nbody\n\n---\n";
+        assert_eq!(
+            split_front_matter(page),
+            ("---\ntitle: x\ntags:\n  - a\n---\n\n", "body\n\n---\n")
+        );
+        assert_eq!(split_front_matter("---\na: b\n---"), ("---\na: b\n---", ""));
+        for text in ["---\n\ntext\n\n---\n", "---\nnot closed: x\n", "text", ""] {
+            assert_eq!(split_front_matter(text), ("", text));
         }
     }
 
