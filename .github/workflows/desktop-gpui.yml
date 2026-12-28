@@ -40,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev libasound2-dev xvfb imagemagick mesa-vulkan-drivers
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev libasound2-dev
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -78,15 +78,7 @@ jobs:
           cargo install cargo-packager --version 0.11.8 --locked
           cargo build --release --locked
           cargo packager --release --formats ${{ matrix.formats }}
-      # The packaged program stays open; the picture shows what it draws.
-      - name: Take a screenshot on Linux
-        if: runner.os == 'Linux'
-        run: |
-          xvfb-run -a -s "-screen 0 1280x820x24" bash -ec '
-            target/release/nanace-desktop & app=$!
-            sleep 10
-            import -window root target/first-screen.png
-            kill $app'
+      # The program stays open; the picture shows what it draws.
       - name: Take a screenshot on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -101,7 +93,7 @@ jobs:
           $image.Save("$PWD/target/first-screen.png")
           Stop-Process $app
       - uses: actions/upload-artifact@v7
-        if: runner.os != 'macOS'
+        if: runner.os == 'Windows'
         with:
           name: Screenshot ${{ matrix.name }}
           path: apps/desktop-gpui/target/first-screen.png
@@ -115,4 +107,34 @@ jobs:
             apps/desktop-gpui/target/packages/*.deb
             apps/desktop-gpui/target/packages/*.AppImage
           if-no-files-found: error
+          retention-days: 14
+
+  # Not on the machine that builds the package: the software renderer of
+  # Ubuntu 22.04 leaves the window black.
+  linux-window:
+    name: Linux window
+    needs: nanace
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Nanace Linux x64
+      - name: Install the package and take a screenshot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./*.deb xvfb openbox imagemagick mesa-vulkan-drivers
+          xvfb-run -a -s "-screen 0 1280x820x24" bash -ec '
+            openbox & sleep 1
+            nanace-desktop & app=$!
+            sleep 10
+            import -window root first-screen.png
+            kill $app'
+          # A blank window has a handful of colors.
+          test "$(identify -format %k first-screen.png)" -gt 1000
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Screenshot Linux x64
+          path: first-screen.png
           retention-days: 14

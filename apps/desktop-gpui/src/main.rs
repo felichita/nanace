@@ -908,10 +908,13 @@ impl Render for Desktop {
         } else {
             self.render_sign_in(cx)
         };
+        // macOS draws its window buttons over the content, and some Linux
+        // desktops draw a title bar of their own.
+        let title_bar = cfg!(windows)
+            || cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Client { .. });
         v_flex()
             .size_full()
-            // macOS draws its window buttons over the content.
-            .when(!cfg!(target_os = "macos"), |el| el.child(TitleBar::new()))
+            .when(title_bar, |el| el.child(TitleBar::new()))
             .child(div().flex_1().min_h_0().w_full().child(content))
     }
 }
