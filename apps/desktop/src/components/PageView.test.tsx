@@ -19,11 +19,13 @@ const PAGE: Context = {
   updated_at: "2026-10-02T00:00:00Z",
 } as Context;
 
-const { workspace } = vi.hoisted(() => {
+const { workspace, editor } = vi.hoisted(() => {
   // jsdom has no matchMedia; lib/layout reads it at import time.
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) as never;
   const team = { id: "team-1", slug: "ops", name: "Ops", my_role: "writer" };
   return {
+    /** What the stub editor was given and what it serializes to. */
+    editor: { loaded: "", markdown: "Body", change: () => {} },
     workspace: {
       org: { id: "org-1" },
       team: (id: string) => (id === team.id ? team : undefined),
@@ -38,16 +40,18 @@ vi.mock("../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/api")>()),
   api: { context: vi.fn(), links: vi.fn(), updateContext: vi.fn() },
 }));
-// The real editor needs a browser layout; the stub hands PageView an editor whose
-// markdown matches the loaded page, so only the title and tags can differ.
+// The real editor needs a browser layout; the stub serializes to `editor.markdown`.
 vi.mock("../editor/schema", async () => ({
-  blocksToMarkdown: () => "Body",
+  blocksToMarkdown: () => editor.markdown,
   PageLinkContext: (await import("react")).createContext(null),
 }));
 vi.mock("../editor/PageEditor", async () => {
   const { useEffect } = await import("react");
   return {
-    PageEditor: ({ onReady }: { onReady: (editor: unknown) => void }) => {
+    PageEditor: (props: { markdown: string; onChange: () => void; onReady: (editor: unknown) => void }) => {
+      const { onReady } = props;
+      editor.loaded = props.markdown;
+      editor.change = props.onChange;
       useEffect(() => onReady({ focus: () => {} }), [onReady]);
       return null;
     },
@@ -60,6 +64,7 @@ describe("PageView", () => {
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    editor.markdown = "Body";
     vi.mocked(api.links).mockResolvedValue({ outgoing: [], backlinks: [], related: [] });
     vi.mocked(api.updateContext).mockImplementation(async (_org, _id, input) => ({
       ...PAGE,
@@ -96,6 +101,42 @@ describe("PageView", () => {
 
     await act(async () => root.unmount());
     expect(api.updateContext).not.toHaveBeenCalled();
+  });
+
+  it("does not save a page the editor only reformats", async () => {
+    client.setQueryData(["page", "org-1", PAGE.id], { ...PAGE, content: "- one\n- two" });
+    editor.markdown = "* one\n* two\n";
+    await render();
+
+    await act(async () => root.unmount());
+    expect(api.updateContext).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stored content when only the title changes", async () => {
+    client.setQueryData(["page", "org-1", PAGE.id], { ...PAGE, content: "- one\n- two" });
+    editor.markdown = "* one\n* two\n";
+    await render();
+    const input = document.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Deploy Runbook");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => root.unmount());
+    expect(vi.mocked(api.updateContext).mock.calls[0][2]).toMatchObject({ content: "- one\n- two" });
+  });
+
+  it("keeps front matter out of the editor and saves it unchanged", async () => {
+    const frontMatter = "---\ntitle: x\ntags: [a, b]\n---\n\n";
+    client.setQueryData(["page", "org-1", PAGE.id], { ...PAGE, content: `${frontMatter}Body` });
+    await render();
+    expect(editor.loaded).toBe("Body");
+    expect(document.body.textContent).toContain("tags: [a, b]");
+
+    editor.markdown = "Edited\n";
+    await act(async () => editor.change());
+    await act(async () => root.unmount());
+    expect(vi.mocked(api.updateContext).mock.calls[0][2]).toMatchObject({ content: `${frontMatter}Edited\n` });
   });
 
   it("saves an edited title when leaving the page", async () => {

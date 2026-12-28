@@ -34,6 +34,7 @@ function Mounted({ onEditor, onUnmount }: { onEditor: (e: Editor) => void; onUnm
 describe("an editor mounted in a view", () => {
   it("keeps page links when serialized while mounted, on unmount and after", async () => {
     let editor: Editor | undefined;
+    let onReady = "";
     let onUnmount = "";
     const root = createRoot(document.body.appendChild(document.createElement("div")));
     await act(async () =>
@@ -41,6 +42,7 @@ describe("an editor mounted in a view", () => {
         <Mounted
           onEditor={(e) => {
             editor = e;
+            onReady = blocksToMarkdown(e);
           }}
           onUnmount={(md) => {
             onUnmount = md;
@@ -53,6 +55,8 @@ describe("an editor mounted in a view", () => {
     await act(async () => root.unmount());
     for (const md of [mounted, onUnmount, blocksToMarkdown(editor!)]) {
       for (const link of LINKS) expect(md).toContain(link);
+      // PageView takes any difference from this for an edit.
+      expect(md).toBe(onReady);
     }
   });
 });
