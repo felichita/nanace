@@ -82,10 +82,15 @@ async fn daemons_talk_through_the_relay_and_strangers_do_not() {
     let prompt = bob.daemon.pending().await.remove(0).0;
     assert_eq!(prompt.body, question);
     assert_eq!(prompt.from_email, alice_email);
-    assert_eq!(
-        alice.daemon.reply_of(sent.request_id).await.unwrap().state,
-        OutState::Delivered
-    );
+    // Bob has the question a moment before his acknowledgement reaches Alice.
+    eventually("alice to see the delivery", 10, || async {
+        alice
+            .daemon
+            .reply_of(sent.request_id)
+            .await
+            .is_ok_and(|r| r.state == OutState::Delivered)
+    })
+    .await;
     let links = alice.daemon.activity().await.connections;
     assert!(links.iter().any(|c| c.peer_id == bob.peer_id), "{links:?}");
 

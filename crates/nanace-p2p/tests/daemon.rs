@@ -39,6 +39,8 @@ struct World {
     policies: HashMap<Uuid, P2pPolicy>,
     reports: Vec<(Uuid, ExchangeReport)>,
     down: bool,
+    /// Users whose daemon alone cannot reach the registry.
+    cut_off: HashSet<Uuid>,
 }
 
 struct FakeRegistry {
@@ -50,7 +52,7 @@ struct FakeRegistry {
 impl FakeRegistry {
     fn world(&self) -> RegistryResult<std::sync::MutexGuard<'_, World>> {
         let world = self.world.lock().unwrap();
-        if world.down {
+        if world.down || world.cut_off.contains(&self.user) {
             return Err(RegistryError::Unavailable("down".to_owned()));
         }
         Ok(world)
@@ -126,7 +128,7 @@ impl Registry for FakeRegistry {
         Ok(world
             .presence
             .iter()
-            .filter(|(team, _, _)| *team == team_id)
+            .filter(|(team, peer, _)| *team == team_id && world.peers.contains_key(peer))
             .map(|(_, peer, label)| PresentPeer {
                 peer_id: peer.clone(),
                 agent_label: label.clone(),
@@ -192,7 +194,10 @@ impl Transport for Link {
             .lock()
             .unwrap()
             .insert((self.me.clone(), peer_id.to_owned()));
-        Ok(target.handle_wire(&self.me, wire).await)
+        target
+            .handle_wire(&self.me, wire)
+            .await
+            .ok_or_else(|| TransportError::Unreachable("not acknowledged".to_owned()))
     }
 
     async fn disconnect(&self, peer_id: &str) {
@@ -601,7 +606,7 @@ async fn peers_outside_the_team_are_neither_found_nor_heard() {
     let wire = Wire::Request(dave.identity.sign_request(&header, "hi".to_owned()));
     assert_eq!(
         alice.daemon.handle_wire(&dave.identity.peer_id, wire).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
     assert!(alice.daemon.inbox("alice").await.is_empty());
     assert_eq!(alice.daemon.find_peers(net.org, net.team, None).await.unwrap(), vec![]);
@@ -636,16 +641,16 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
     };
     assert_eq!(
         deliver(&alice.identity, unsigned).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
     let resigned = mallory.sign_request(&good, "ok".to_owned());
     assert_eq!(
         deliver(&alice.identity, resigned).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
     assert_eq!(
         deliver(&mallory, signed.clone()).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
 
     let variant = |change: fn(&mut RequestHeader)| {
@@ -692,7 +697,11 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
             "trace id",
         ),
     ] {
-        assert_eq!(deliver(&alice.identity, signed).await, Ack::Rejected(expected), "{why}");
+        assert_eq!(
+            deliver(&alice.identity, signed).await,
+            Some(Ack::Rejected(expected)),
+            "{why}"
+        );
     }
     // Addressed to another peer.
     let misrouted = alice
@@ -700,7 +709,7 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
         .sign_request(&net.header(&alice, &reader, "ok"), "ok".to_owned());
     assert_eq!(
         deliver(&alice.identity, misrouted).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
 
     // Too large for the team, or carrying a secret.
@@ -708,7 +717,7 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
     let oversized = alice.identity.sign_request(&net.header(&alice, &bob, &big), big);
     assert_eq!(
         deliver(&alice.identity, oversized).await,
-        Ack::Rejected(RejectReason::Size)
+        Some(Ack::Rejected(RejectReason::Size))
     );
     let leak = "use nnc_pat_AbCdEfGh12345678";
     let leaking = alice
@@ -716,7 +725,7 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
         .sign_request(&net.header(&alice, &bob, leak), leak.to_owned());
     assert_eq!(
         deliver(&alice.identity, leaking).await,
-        Ack::Rejected(RejectReason::Pattern)
+        Some(Ack::Rejected(RejectReason::Pattern))
     );
 
     // The policy lists no rule for readers.
@@ -725,15 +734,15 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
         .sign_request(&net.header(&reader, &bob, "ok"), "ok".to_owned());
     assert_eq!(
         deliver(&reader.identity, from_reader).await,
-        Ack::Rejected(RejectReason::Policy)
+        Some(Ack::Rejected(RejectReason::Policy))
     );
 
     // None of that reached the agent. A good request does, once.
     assert!(bob.daemon.inbox("bob").await.is_empty());
-    assert_eq!(deliver(&alice.identity, signed.clone()).await, Ack::Accepted);
+    assert_eq!(deliver(&alice.identity, signed.clone()).await, Some(Ack::Accepted));
     assert_eq!(
         deliver(&alice.identity, signed).await,
-        Ack::Rejected(RejectReason::Replay)
+        Some(Ack::Rejected(RejectReason::Replay))
     );
     assert_eq!(bob.daemon.inbox("bob").await.len(), 1);
 
@@ -747,8 +756,12 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
             .sign_request(&net.header(&alice, &bob, "ok"), "ok".to_owned());
         acks.push(deliver(&alice.identity, signed).await);
     }
-    assert_eq!(acks.iter().filter(|a| **a == Ack::Accepted).count(), 3, "{acks:?}");
-    assert_eq!(acks[4], Ack::Rejected(RejectReason::Rate));
+    assert_eq!(
+        acks.iter().filter(|a| **a == Some(Ack::Accepted)).count(),
+        3,
+        "{acks:?}"
+    );
+    assert_eq!(acks[4], Some(Ack::Rejected(RejectReason::Rate)));
 
     // Turning P2P off in the policy stops everything within the cache time.
     net.policy(|p| p.enabled = false);
@@ -758,7 +771,7 @@ async fn bad_envelopes_are_refused_before_anyone_sees_them() {
         .sign_request(&net.header(&alice, &bob, "ok"), "ok".to_owned());
     assert_eq!(
         deliver(&alice.identity, signed).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
 }
 
@@ -877,7 +890,7 @@ async fn nothing_secret_leaves_or_arrives() {
     let wire = Wire::Answer(bob.identity.sign_answer(&answer, body));
     assert_eq!(
         alice.daemon.handle_wire(&bob.identity.peer_id, wire.clone()).await,
-        Ack::Accepted
+        Some(Ack::Accepted)
     );
     let reply = alice.daemon.reply_of(sent.request_id).await.unwrap();
     assert_eq!(reply.state, OutState::Answered);
@@ -887,11 +900,11 @@ async fn nothing_secret_leaves_or_arrives() {
     // An answer is taken once, and only from the peer that was asked.
     assert_eq!(
         alice.daemon.handle_wire(&bob.identity.peer_id, wire.clone()).await,
-        Ack::Rejected(RejectReason::Replay)
+        Some(Ack::Rejected(RejectReason::Replay))
     );
     assert_eq!(
         alice.daemon.handle_wire(&robo.identity.peer_id, wire).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
 }
 
@@ -1133,7 +1146,7 @@ async fn messages_and_settings_survive_a_restart_and_stop_all_stops() {
         bob.daemon
             .handle_wire(&alice.identity.peer_id, Wire::Request(signed))
             .await,
-        Ack::Rejected(RejectReason::Replay)
+        Some(Ack::Rejected(RejectReason::Replay))
     );
 
     // "Stop everything": what waits is refused, presence goes, nothing new
@@ -1202,6 +1215,128 @@ async fn connections_to_peers_the_registry_drops_are_closed() {
         alice.daemon.send("alice", net.ask(&bob, "still there?")).await,
         Err(DaemonError::Registry(_))
     ));
+}
+
+#[tokio::test]
+async fn a_new_message_to_a_revoked_peer_is_refused_at_once() {
+    let net = Net::new();
+    let alice = net
+        .join("alice", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let bob = net
+        .join("bob", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    alice.daemon.send("alice", net.ask(&bob, "hello")).await.unwrap();
+    settle().await;
+
+    // No time passes, so the answer cached for the first message is fresh.
+    net.world.lock().unwrap().peers.remove(&bob.identity.peer_id);
+    let after = alice.daemon.send("alice", net.ask(&bob, "still there?")).await;
+    assert!(matches!(after, Err(DaemonError::NotFound)), "{after:?}");
+}
+
+#[tokio::test]
+async fn queued_text_is_not_delivered_to_a_peer_revoked_meanwhile() {
+    let net = Net::new();
+    let alice = net
+        .join("alice", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let bob = net
+        .join("bob", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let revoke = |node: &Node| net.world.lock().unwrap().peers.remove(&node.identity.peer_id);
+    let restore = |node: &Node| {
+        let mut world = net.world.lock().unwrap();
+        world.peers.insert(node.identity.peer_id.clone(), node.user);
+    };
+    let offline = |node: &Node| net.hub.offline.lock().unwrap().insert(node.identity.peer_id.clone());
+    let online = || net.hub.offline.lock().unwrap().clear();
+
+    // A question waits for Bob, who is revoked before he comes online.
+    offline(&bob);
+    let sent = alice.daemon.send("alice", net.ask(&bob, "which hosts?")).await.unwrap();
+    settle().await;
+    revoke(&bob);
+    online();
+    net.advance(61);
+    alice.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Queued);
+    assert!(bob.daemon.inbox("bob").await.is_empty());
+
+    // Not vouched for may also mean not present for a while: it waits.
+    restore(&bob);
+    net.advance(61);
+    alice.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Delivered);
+    assert_eq!(bob.daemon.inbox("bob").await.len(), 1);
+
+    // The same for an answer, when the peer that asked is revoked.
+    offline(&alice);
+    bob.daemon
+        .reply("bob", sent.request_id, "db-1".to_owned(), vec![])
+        .await
+        .unwrap();
+    settle().await;
+    revoke(&alice);
+    online();
+    net.advance(61);
+    bob.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Delivered);
+    restore(&alice);
+    net.advance(61);
+    bob.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Answered);
+}
+
+#[tokio::test]
+async fn a_request_waits_while_its_receiver_cannot_reach_the_registry() {
+    let net = Net::new();
+    let alice = net
+        .join("alice", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let bob = net
+        .join("bob", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    net.world.lock().unwrap().cut_off.insert(bob.user);
+    net.advance(31);
+    let sent = alice.daemon.send("alice", net.ask(&bob, "which hosts?")).await.unwrap();
+    settle().await;
+    assert_eq!(alice.state_of(sent.request_id).await, (OutState::Queued, None));
+    assert!(bob.daemon.inbox("bob").await.is_empty(), "nothing unchecked is shown");
+
+    net.world.lock().unwrap().cut_off.clear();
+    net.advance(61);
+    alice.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Delivered);
+    assert_eq!(bob.daemon.inbox("bob").await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_is_not_lost_while_its_receiver_cannot_reach_the_registry() {
+    let net = Net::new();
+    let alice = net
+        .join("alice", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let bob = net
+        .join("bob", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let sent = alice.daemon.send("alice", net.ask(&bob, "which hosts?")).await.unwrap();
+    settle().await;
+    net.world.lock().unwrap().cut_off.insert(alice.user);
+    net.advance(31);
+    bob.daemon
+        .reply("bob", sent.request_id, "db-1".to_owned(), vec![])
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Delivered);
+
+    net.world.lock().unwrap().cut_off.clear();
+    net.advance(61);
+    bob.daemon.tick().await;
+    let reply = alice.daemon.reply_of(sent.request_id).await.unwrap();
+    assert_eq!(reply.state, OutState::Answered);
+    assert_eq!(reply.answer.as_deref(), Some("db-1"));
 }
 
 #[tokio::test]
@@ -1432,7 +1567,7 @@ async fn answers_and_addresses_are_checked_against_the_registry() {
     net.advance(31);
     assert_eq!(
         alice.daemon.handle_wire(&bob.identity.peer_id, wire).await,
-        Ack::Rejected(RejectReason::Invalid)
+        Some(Ack::Rejected(RejectReason::Invalid))
     );
     assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Delivered);
 }

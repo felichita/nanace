@@ -673,7 +673,11 @@ may turn it off unless the team policy sets `require_answer_review: true`.
 A peer without the desktop app has nobody to ask and answers on its own.
 
 **Delivery.** A request waits in the sender's queue and is retried until
-its deadline (`request_ttl_secs`), then expires. There is no mailbox on the
+its deadline (`request_ttl_secs`), then expires. Sending asks the registry
+about the receiver, and every attempt to deliver a request or an answer checks
+it again (at most 30 seconds old), so a peer revoked while text waits for it
+does not get it. A receiver that cannot reach the registry to check a message
+leaves it unacknowledged, and the sender tries again. There is no mailbox on the
 server, so both daemons must be online at the same moment at some point
 before the deadline. Queued messages are files only the user can read
 (`<state dir>/spool`). Their text does not outlive the exchange: a request's
