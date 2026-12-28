@@ -126,7 +126,7 @@ impl Registry for FakeRegistry {
         Ok(world
             .presence
             .iter()
-            .filter(|(team, _, _)| *team == team_id)
+            .filter(|(team, peer, _)| *team == team_id && world.peers.contains_key(peer))
             .map(|(_, peer, label)| PresentPeer {
                 peer_id: peer.clone(),
                 agent_label: label.clone(),
@@ -1202,6 +1202,77 @@ async fn connections_to_peers_the_registry_drops_are_closed() {
         alice.daemon.send("alice", net.ask(&bob, "still there?")).await,
         Err(DaemonError::Registry(_))
     ));
+}
+
+#[tokio::test]
+async fn a_new_message_to_a_revoked_peer_is_refused_at_once() {
+    let net = Net::new();
+    let alice = net
+        .join("alice", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let bob = net
+        .join("bob", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    alice.daemon.send("alice", net.ask(&bob, "hello")).await.unwrap();
+    settle().await;
+
+    // No time passes, so the answer cached for the first message is fresh.
+    net.world.lock().unwrap().peers.remove(&bob.identity.peer_id);
+    let after = alice.daemon.send("alice", net.ask(&bob, "still there?")).await;
+    assert!(matches!(after, Err(DaemonError::NotFound)), "{after:?}");
+}
+
+#[tokio::test]
+async fn queued_text_is_not_delivered_to_a_peer_revoked_meanwhile() {
+    let net = Net::new();
+    let alice = net
+        .join("alice", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let bob = net
+        .join("bob", Some(TeamRole::Writer), ClientKind::Desktop, AcceptMode::Team)
+        .await;
+    let revoke = |node: &Node| net.world.lock().unwrap().peers.remove(&node.identity.peer_id);
+    let restore = |node: &Node| {
+        let mut world = net.world.lock().unwrap();
+        world.peers.insert(node.identity.peer_id.clone(), node.user);
+    };
+    let offline = |node: &Node| net.hub.offline.lock().unwrap().insert(node.identity.peer_id.clone());
+    let online = || net.hub.offline.lock().unwrap().clear();
+
+    // A question waits for Bob, who is revoked before he comes online.
+    offline(&bob);
+    let sent = alice.daemon.send("alice", net.ask(&bob, "which hosts?")).await.unwrap();
+    settle().await;
+    revoke(&bob);
+    online();
+    net.advance(61);
+    alice.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Queued);
+    assert!(bob.daemon.inbox("bob").await.is_empty());
+
+    // Not vouched for may also mean not present for a while: it waits.
+    restore(&bob);
+    net.advance(61);
+    alice.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Delivered);
+    assert_eq!(bob.daemon.inbox("bob").await.len(), 1);
+
+    // The same for an answer, when the peer that asked is revoked.
+    offline(&alice);
+    bob.daemon
+        .reply("bob", sent.request_id, "db-1".to_owned(), vec![])
+        .await
+        .unwrap();
+    settle().await;
+    revoke(&alice);
+    online();
+    net.advance(61);
+    bob.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Delivered);
+    restore(&alice);
+    net.advance(61);
+    bob.daemon.tick().await;
+    assert_eq!(alice.state_of(sent.request_id).await.0, OutState::Answered);
 }
 
 #[tokio::test]

@@ -23,7 +23,7 @@ use crate::registry::{
 };
 use crate::secrets::SecretScanner;
 use crate::spool::{Spool, write_private};
-use crate::transport::{Connection, Transport};
+use crate::transport::{Connection, Transport, TransportError};
 
 /// How far a sender's clock may be from ours.
 const CLOCK_SKEW_SECS: i64 = 120;
@@ -522,6 +522,12 @@ impl Daemon {
         {
             return Ok(cached.clone());
         }
+        self.lookup_now(peer_id).await
+    }
+
+    /// Like `lookup`, but always asks the registry and renews the cache.
+    async fn lookup_now(&self, peer_id: &str) -> Result<Option<PeerInfo>, RegistryError> {
+        let now = self.now();
         let info = self.registry.lookup(peer_id).await?;
         self.state
             .lock()
@@ -529,6 +535,29 @@ impl Daemon {
             .lookups
             .insert(peer_id.to_owned(), (now, info.clone()));
         Ok(info)
+    }
+
+    /// Whether the registry still vouches for the other side of an exchange:
+    /// its peer is bound to the same user and present in the team. A registry
+    /// failure is a no.
+    async fn still_vouched(&self, party: &Party, team_id: Uuid) -> bool {
+        self.lookup(&party.peer_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.user_id == party.user_id && info.role_in(team_id).is_some())
+    }
+
+    /// Sends a queued message, unless its receiver was revoked or left the
+    /// team since it was queued. That looks the same as being offline for a
+    /// while, so the message is not given up but tried again until its deadline.
+    async fn deliver(&self, to: &Party, team_id: Uuid, addrs: &[String], wire: Wire) -> Result<Ack, TransportError> {
+        if !self.still_vouched(to, team_id).await {
+            return Err(TransportError::Unreachable(
+                "the registry does not vouch for the peer".to_owned(),
+            ));
+        }
+        self.transport.send(&to.peer_id, addrs, wire).await
     }
 
     /// The accept mode that applies in a team right now.
@@ -673,7 +702,8 @@ impl Daemon {
                 ),
             );
         }
-        let Some(peer) = self.lookup(&params.to_peer).await? else {
+        // Not from the cache: a peer revoked a moment ago is refused.
+        let Some(peer) = self.lookup_now(&params.to_peer).await? else {
             return Err(DaemonError::NotFound);
         };
         let (Some(my_role), Some(their_role)) = (me.role_in(params.team_id), peer.role_in(params.team_id)) else {
@@ -758,17 +788,24 @@ impl Daemon {
 
     /// One delivery attempt of a queued request.
     async fn deliver_request(&self, request_id: Uuid) {
-        let Some((request, peer, addrs)) = ({
+        let Some((request, to, team_id, addrs)) = ({
             let state = self.state.lock().await;
             state
                 .out
                 .get(&request_id)
                 .filter(|o| o.state == OutState::Queued)
-                .map(|o| (o.request.clone(), o.header.to.peer_id.clone(), o.addrs.clone()))
+                .map(|o| {
+                    (
+                        o.request.clone(),
+                        o.header.to.clone(),
+                        o.header.team_id,
+                        o.addrs.clone(),
+                    )
+                })
         }) else {
             return;
         };
-        let outcome = self.transport.send(&peer, &addrs, Wire::Request(request)).await;
+        let outcome = self.deliver(&to, team_id, &addrs, Wire::Request(request)).await;
         let now = self.now();
         let mut state = self.state.lock().await;
         let Some(record) = state.out.get_mut(&request_id).filter(|o| o.state == OutState::Queued) else {
@@ -1294,17 +1331,17 @@ impl Daemon {
     }
 
     async fn deliver_answer(&self, request_id: Uuid) {
-        let Some((answer, peer)) = ({
+        let Some((answer, to, team_id)) = ({
             let state = self.state.lock().await;
             state
                 .inc
                 .get(&request_id)
                 .filter(|r| r.state == InState::AnswerQueued)
-                .and_then(|r| Some((r.answer.clone()?, r.header.from.peer_id.clone())))
+                .and_then(|r| Some((r.answer.clone()?, r.header.from.clone(), r.header.team_id)))
         }) else {
             return;
         };
-        let outcome = self.transport.send(&peer, &[], Wire::Answer(answer)).await;
+        let outcome = self.deliver(&to, team_id, &[], Wire::Answer(answer)).await;
         let now = self.now();
         let mut state = self.state.lock().await;
         let Some(record) = state
@@ -1372,12 +1409,9 @@ impl Daemon {
         // The registry still vouches for the answering peer: bound to the
         // user the request went to and present in the team. A revoked peer's
         // answer is refused; on a registry failure it is sent again.
-        self.lookup(from_peer)
-            .await
-            .ok()
-            .flatten()
-            .filter(|info| info.user_id == opened.header.to.user_id && info.role_in(team_id).is_some())
-            .ok_or(RejectReason::Invalid)?;
+        if !self.still_vouched(&opened.header.to, team_id).await {
+            return Err(RejectReason::Invalid);
+        }
         // The answer is scanned before a model sees it; a blocked answer is
         // recorded as answered with its text dropped.
         let blocked = match self.policy(org_id, team_id).await {
