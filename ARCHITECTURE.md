@@ -30,6 +30,9 @@ agreed design that is not implemented yet.
   - Autosave sends `base_updated_at`. When the page changed in the meantime,
     the server answers `409`, and the app offers a reload instead of
     overwriting.
+  - BlockNote reformats markdown, so a page is saved only when the editor's
+    output differs from what it produced on load. Front matter stays outside
+    the editor: it is shown read-only and saved unchanged.
 - **Claude memory import:**
   - **Reading:** the button reads Claude Code memory files
     (`~/.claude/projects/*/memory/*.md`) through one read-only Tauri command.
