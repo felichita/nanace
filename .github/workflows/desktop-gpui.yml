@@ -63,6 +63,15 @@ jobs:
           cp -R target/bundle/Nanace.app target/packages/dmg/
           ln -s /Applications target/packages/dmg/Applications
           hdiutil create -volname Nanace -srcfolder target/packages/dmg -format UDZO target/packages/Nanace.dmg
+      # cargo-packager 0.11.8 fetches AppRun without execute permission for
+      # everyone, which appimagetool refuses. It keeps a file that is there.
+      - name: Fetch AppRun
+        if: runner.os == 'Linux'
+        run: |
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
       - name: Package
         if: matrix.formats
         run: |
