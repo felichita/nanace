@@ -40,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev libasound2-dev xvfb mesa-vulkan-drivers
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev libasound2-dev xvfb imagemagick mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -53,23 +53,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --features driver --locked -- -D warnings
       - run: cargo test --locked
-      # The window opens and draws its first screen.
-      - name: Take a screenshot
-        run: |
-          cargo build --locked --features driver
-          printf 'wait 3000\nscreenshot first-screen.png\nquit\n' > target/script.txt
-          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} target/debug/nanace-desktop < target/script.txt
-          test -s first-screen.png
-        env:
-          GPUI_KIT_DRIVER: stdin
-          GPUI_KIT_DRIVER_SIZE: 1280x820
-          NANACE_PROTOTYPE_HOME: ${{ runner.temp }}
-        timeout-minutes: 15
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Screenshot ${{ matrix.name }}
-          path: apps/desktop-gpui/first-screen.png
-          retention-days: 14
       - name: Build nanace-mcp and nanace-p2p
         run: node ../desktop/scripts/build-mcp.mjs
       - name: Package for macOS
@@ -86,6 +69,34 @@ jobs:
           cargo install cargo-packager --version 0.11.8 --locked
           cargo build --release --locked
           cargo packager --release --formats ${{ matrix.formats }}
+      # The packaged program stays open; the picture shows what it draws.
+      - name: Take a screenshot on Linux
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a -s "-screen 0 1280x820x24" bash -ec '
+            target/release/nanace-desktop & app=$!
+            sleep 10
+            import -window root target/first-screen.png
+            kill $app'
+      - name: Take a screenshot on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process target/release/nanace-desktop.exe -PassThru
+          Start-Sleep 10
+          if ($app.HasExited) { throw "Nanace exited with $($app.ExitCode)" }
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+          $image.Save("$PWD/target/first-screen.png")
+          Stop-Process $app
+      - uses: actions/upload-artifact@v7
+        if: runner.os != 'macOS'
+        with:
+          name: Screenshot ${{ matrix.name }}
+          path: apps/desktop-gpui/target/first-screen.png
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         with:
           name: Nanace ${{ matrix.name }}

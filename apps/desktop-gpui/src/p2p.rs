@@ -462,18 +462,20 @@ pub struct Activity {
 mod tests {
     use super::{P2p, Saved};
 
-    #[cfg(unix)]
     #[test]
     fn files_are_private_and_claude_gets_no_secret() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("nanace-gpui-p2p-{}", std::process::id()));
         let p2p = P2p::at(dir.clone());
         assert!(p2p.mcp_env("https://kb.example.com").is_none());
         p2p.write("p2p.token", b"nnc_pat_first").unwrap();
         p2p.write("p2p.token", b"nnc_pat_second").unwrap();
         assert_eq!(std::fs::read(p2p.file("p2p.token")).unwrap(), b"nnc_pat_second");
-        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&p2p.file("p2p.token")), mode(&dir)), (0o600, 0o700));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&p2p.file("p2p.token")), mode(&dir)), (0o600, 0o700));
+        }
 
         p2p.save(&Saved {
             enabled: true,
