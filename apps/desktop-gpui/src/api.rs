@@ -19,6 +19,8 @@ pub enum ApiError {
     Conflict,
     Status(u16, String),
     Transport(String),
+    /// The account is in no workspace.
+    NoWorkspace,
 }
 
 impl std::fmt::Display for ApiError {
@@ -27,6 +29,7 @@ impl std::fmt::Display for ApiError {
             Self::Conflict => f.write_str("someone else changed this page"),
             Self::Status(code, message) => write!(f, "{message} ({code})"),
             Self::Transport(message) => f.write_str(message),
+            Self::NoWorkspace => f.write_str("this account is in no workspace yet"),
         }
     }
 }
@@ -467,7 +470,7 @@ impl Client {
             .find(|o| Some(o.id.as_str()) == org)
             .or(orgs.first())
             .cloned()
-            .ok_or_else(|| ApiError::Transport("this account is in no workspace yet".into()))?;
+            .ok_or(ApiError::NoWorkspace)?;
         let mut teams = Vec::new();
         let all_teams: Vec<Team> = self.get(&format!("/orgs/{}/teams", current.id))?;
         for team in all_teams.clone() {
@@ -553,6 +556,18 @@ impl Client {
 
     pub fn remove_org_member(&self, org: &str, user: &str) -> Result<(), ApiError> {
         self.change("DELETE", &format!("/orgs/{org}/members/{user}"), None)
+    }
+
+    /// Creates a workspace with a first teamspace.
+    pub fn create_org(&self, slug: &str, name: &str) -> Result<(), ApiError> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let org: Created = self.write("POST", "/orgs", Some(json!({ "slug": slug, "name": name })))?;
+        // The workspace exists either way, and its settings add teamspaces.
+        let _ = self.create_team(&org.id, "general", "General");
+        Ok(())
     }
 
     pub fn create_team(&self, org: &str, slug: &str, name: &str) -> Result<(), ApiError> {

@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 
 cargo build --release
-binary="${CARGO_TARGET_DIR:-target}/release/nanace-desktop-gpui"
+binary="${CARGO_TARGET_DIR:-target}/release/nanace-desktop"
 app="target/bundle/Nanace.app"
 helpers="${NANACE_HELPERS:-../desktop/src-tauri/binaries}"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
@@ -26,7 +26,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleDisplayName</key><string>Nanace</string>
-  <key>CFBundleExecutable</key><string>nanace-desktop-gpui</string>
+  <key>CFBundleExecutable</key><string>nanace-desktop</string>
   <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>CFBundleIdentifier</key><string>dev.nanace.desktop-gpui</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

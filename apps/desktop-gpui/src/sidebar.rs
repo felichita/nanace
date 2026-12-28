@@ -13,7 +13,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use gpui_kit::assets::IconName;
 
-use crate::ui::{drag_area, hint, icon, icon_button, initial, one_line, palette, selectable, team_icon};
+use crate::ui::{drag_area, hint, icon, icon_button, initial, one_line, palette, selectable, shortcut, team_icon};
 use crate::{Desktop, Route};
 
 const ROW_HEIGHT: f32 = 30.;
@@ -303,7 +303,7 @@ impl Desktop {
                 drag_area(h_flex().h(px(38.)).flex_none().justify_end().px_2()).child(
                     icon_button("close-sidebar", IconName::ChevronsLeft)
                         .xsmall()
-                        .tooltip("Collapse sidebar (⌘\\)")
+                        .tooltip(format!("Collapse sidebar ({})", shortcut("\\")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sidebar_open = false;
                             cx.notify();
@@ -320,7 +320,7 @@ impl Desktop {
                         self.nav_row(IconName::Search, "Search", false, cx, |this, window, cx| {
                             this.open_palette(window, cx);
                         })
-                        .child(hint("⌘F", cx)),
+                        .child(hint(shortcut("F"), cx)),
                     )
                     .child(self.nav_row(
                         IconName::House,

@@ -17,7 +17,6 @@ static CHANGING: Mutex<()> = Mutex::new(());
 const INSTALLED_DIR: &str = "dev.nanace.desktop";
 pub const OWN_DIR: &str = "dev.nanace.desktop-gpui";
 const ROTATION: &str = "claude-rotation.json";
-const INSTALLED_APP: &str = "/Applications/nanace.app/Contents/MacOS";
 
 /// Replaces the home and settings directories in tests of the prototype.
 fn test_home() -> Option<PathBuf> {
@@ -34,17 +33,18 @@ pub fn config_dir() -> PathBuf {
         dir
     } else if cfg!(target_os = "macos") {
         home().join("Library/Application Support")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map_or_else(|| home().join("AppData/Roaming"), PathBuf::from)
     } else {
         std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from)
     }
 }
 
-/// A program shipped with the app: next to this one, or in the installed app.
+/// A program shipped with the app, next to this one.
 pub fn bundled(name: &str) -> Option<PathBuf> {
-    let here = std::env::current_exe().ok().map(|exe| exe.with_file_name(name));
-    here.into_iter()
-        .chain([PathBuf::from(INSTALLED_APP).join(name)])
-        .find(|path| path.is_file())
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::current_exe().ok()?.with_file_name(file);
+    path.is_file().then_some(path)
 }
 
 /// The server used last here, else the one of the Tauri app.
@@ -100,7 +100,7 @@ pub fn connect(
     allow_writes: bool,
     p2p: &P2p,
 ) -> Result<ClaudeStatus, String> {
-    let binary = bundled("nanace-mcp").ok_or("The MCP server was not found next to this program or in the app.")?;
+    let binary = bundled("nanace-mcp").ok_or("The MCP server is missing next to the app.")?;
     let _changing = changing();
     let paths = paths();
     let mut rotation = load_rotation();

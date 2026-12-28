@@ -234,6 +234,12 @@ pub fn drag_area(el: Div) -> Div {
     })
 }
 
+/// How a shortcut is written here: ⌘F, or Ctrl+F.
+pub fn shortcut(key: &str) -> String {
+    let command = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+    format!("{command}{key}")
+}
+
 pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Button {
     Button::new(id).ghost().small().icon(Icon::new(icon))
 }

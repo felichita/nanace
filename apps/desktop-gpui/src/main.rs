@@ -9,9 +9,11 @@
 //! at startup and `NANACE_PROTOTYPE_PAGE` opens that page id after 12 seconds.
 //! `NANACE_PROTOTYPE_HOME` replaces the home directory in tests.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod api;
 // Registering with Claude and reading its memory are the Tauri app's own code.
-// Renewing tokens stays with that app, so parts of it are not used here.
+// Parts of it are not used here.
 #[allow(dead_code)]
 #[path = "../../desktop/src-tauri/src/claude.rs"]
 mod claude;
@@ -46,7 +48,7 @@ use std::{
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -62,6 +64,7 @@ use p2p::P2p;
 use p2p_dialog::Prompts;
 use palette::Palette;
 use session::Session;
+use settings::slugify;
 use trash::Trash;
 use ui::{crumb, drag_area, icon_button};
 
@@ -127,6 +130,9 @@ struct Desktop {
     /// Why the user is back at the sign-in screen, when nothing went wrong.
     sign_in_note: Option<SharedString>,
     signing_in: Option<SignIn>,
+    /// Signed in, but in no workspace yet.
+    newcomer: Option<Client>,
+    workspace_name: Entity<InputState>,
     session: Option<Arc<Session>>,
 
     route: Route,
@@ -187,6 +193,7 @@ impl Desktop {
             state
         });
         let this = cx.weak_entity();
+        let workspace_name = cx.new(|cx| InputState::new(window, cx).placeholder("My Company"));
         let subscriptions = vec![
             cx.observe_window_appearance(window, |_, window, cx| ui::apply_theme(window, cx)),
             cx.intercept_keystrokes(move |event, window, cx| {
@@ -200,6 +207,11 @@ impl Desktop {
             cx.subscribe(&email, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.sign_in(SignIn::Email, cx);
+                }
+            }),
+            cx.subscribe(&workspace_name, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.create_workspace(cx);
                 }
             }),
             cx.subscribe_in(&new_tag, window, |this, input, event: &InputEvent, window, cx| {
@@ -233,6 +245,8 @@ impl Desktop {
             sign_in_error: None,
             sign_in_note: None,
             signing_in: None,
+            newcomer: None,
+            workspace_name,
             session: None,
             route: Route::Home,
             sidebar_open: true,
@@ -301,11 +315,11 @@ impl Desktop {
                         (None, SignIn::Saved) => Client::saved_session(&server)?,
                         (None, SignIn::Kept) => match Client::kept(&server)? {
                             Some(client) => client,
-                            None => return Ok(None),
+                            None => return Ok(Entered::Nowhere),
                         },
                         (None, _) => Client::dev_login(&server, &email)?.keep()?,
                     };
-                    let ws = client.workspace(None).inspect_err(|err| match (how, err) {
+                    let entered = enter(client.clone()).inspect_err(|err| match (how, err) {
                         // Expired or revoked.
                         (SignIn::Kept, ApiError::Status(401, _)) => client.forget(),
                         // Offline, for example: it is good for the next time.
@@ -316,21 +330,27 @@ impl Desktop {
                         // Worth no more than typing the address again.
                         let _ = connect::save_server(client.server());
                     }
-                    Ok::<_, String>(Some(Session { client, ws }))
+                    Ok::<_, String>(entered)
                 })
                 .await
         });
+        self.finish_sign_in(request, cx);
+    }
+
+    fn finish_sign_in(&self, request: Task<Result<Entered, String>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |this, cx| {
                 this.signing_in = None;
                 match result {
-                    Ok(Some(session)) => {
+                    Ok(Entered::Workspace(session)) => {
+                        this.newcomer = None;
                         this.session = Some(Arc::new(session));
                         this.watch_p2p(cx);
                         this.watch_claude(cx);
                     }
-                    Ok(None) => {}
+                    Ok(Entered::NoWorkspace(client)) => this.newcomer = Some(client),
+                    Ok(Entered::Nowhere) => {}
                     Err(err) => this.sign_in_error = Some(err.into()),
                 }
                 cx.notify();
@@ -338,6 +358,34 @@ impl Desktop {
             .ok();
         })
         .detach();
+    }
+
+    /// Opens the workspace of someone who had none: a new one called `name`,
+    /// or one they were invited to since.
+    fn first_workspace(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        let Some(client) = self.newcomer.clone().filter(|_| self.signing_in.is_none()) else {
+            return;
+        };
+        self.signing_in = Some(SignIn::Kept);
+        self.sign_in_error = None;
+        let request = cx.background_executor().spawn(async move {
+            if let Some(name) = name {
+                // Workspace ids are unique on the server.
+                let suffix = signin::random_secret()?.to_lowercase();
+                let suffix: String = suffix.chars().filter(char::is_ascii_alphanumeric).take(4).collect();
+                client.create_org(&format!("{}-{suffix}", slugify(&name)), &name)?;
+            }
+            Ok(enter(client)?)
+        });
+        self.finish_sign_in(request, cx);
+        cx.notify();
+    }
+
+    fn create_workspace(&mut self, cx: &mut Context<Self>) {
+        let name = self.workspace_name.read(cx).value().trim().to_owned();
+        if !name.is_empty() {
+            self.first_workspace(Some(name), cx);
+        }
     }
 
     /// Renews Claude's tokens while the window is open: one that is not used
@@ -572,14 +620,16 @@ impl Desktop {
     /// Back to the sign-in screen, without a session.
     fn leave(&mut self, cx: &mut Context<Self>) {
         self.close_page();
-        let (session, p2p) = (self.session.take(), self.p2p.clone());
+        let client = self.newcomer.take();
+        let client = self.session.take().map(|s| s.client.clone()).or(client);
+        let p2p = self.p2p.clone();
         cx.background_executor()
             .spawn(async move {
                 // The daemon acts as the signed-in user; it stops with the
                 // session. Its token and setting stay for the next one.
                 p2p.stop();
-                if let Some(session) = session {
-                    session.client.end();
+                if let Some(client) = client {
+                    client.end();
                 }
             })
             .detach();
@@ -710,6 +760,48 @@ impl Desktop {
             Some(_) => "Signing in…",
             None => "Continue with Google",
         };
+        let form = v_flex()
+            .child(button("google", google, SignIn::Google).primary())
+            .child(button("saved", "Open the app's sign-in, read-only", SignIn::Saved))
+            .child(Input::new(&self.email))
+            .child(button("sign-in", "Continue with email", SignIn::Email))
+            .child(ui::hint("Server", cx))
+            .child(Input::new(&self.server))
+            .children(self.sign_in_note.clone().map(|text| ui::note(text, false, cx)));
+        self.render_welcome("Welcome to nanace", form, cx)
+    }
+
+    /// The first screen of an account without a workspace.
+    fn render_onboarding(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.signing_in.is_some();
+        let text = "A workspace holds teamspaces of pages. You can invite people to each teamspace.";
+        let form = v_flex()
+            .child(ui::note(text, false, cx))
+            .child(Input::new(&self.workspace_name))
+            .child(
+                Button::new("create-workspace")
+                    .label("Continue")
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.create_workspace(cx))),
+            )
+            .child(
+                Button::new("check-invitation")
+                    .label("I was invited, check again")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.first_workspace(None, cx))),
+            )
+            .child(
+                Button::new("leave")
+                    .label("Sign out")
+                    .ghost()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
+            );
+        self.render_welcome("Create a workspace", form, cx)
+    }
+
+    fn render_welcome(&self, title: &'static str, form: Div, cx: &App) -> AnyElement {
         v_flex()
             .size_full()
             .items_center()
@@ -718,14 +810,8 @@ impl Desktop {
                 v_flex()
                     .w(px(320.))
                     .gap_3()
-                    .child(div().text_xl().font_semibold().child("Welcome to nanace"))
-                    .child(button("google", google, SignIn::Google).primary())
-                    .child(button("saved", "Open the app's sign-in, read-only", SignIn::Saved))
-                    .child(Input::new(&self.email))
-                    .child(button("sign-in", "Continue with email", SignIn::Email))
-                    .child(ui::hint("Server", cx))
-                    .child(Input::new(&self.server))
-                    .children(self.sign_in_note.clone().map(|text| ui::note(text, false, cx)))
+                    .child(div().text_xl().font_semibold().child(title))
+                    .child(form.gap_3())
                     .when_some(self.sign_in_error.clone(), |el, err| {
                         el.child(div().text_sm().text_color(cx.theme().danger).child(err))
                     }),
@@ -770,7 +856,7 @@ impl Desktop {
     fn topbar(&self, left: impl IntoElement, right: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
         let closed = !self.sidebar_open;
         // Room for the macOS window buttons.
-        let inset = if closed { 84. } else { 12. };
+        let inset = if closed && cfg!(target_os = "macos") { 84. } else { 12. };
         drag_area(
             h_flex()
                 .flex_none()
@@ -783,7 +869,7 @@ impl Desktop {
         .when(closed, |el| {
             el.child(
                 icon_button("open-sidebar", IconName::ChevronsRight)
-                    .tooltip("Open sidebar (⌘\\)")
+                    .tooltip(format!("Open sidebar ({})", ui::shortcut("\\")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_open = true;
                         cx.notify();
@@ -815,9 +901,23 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.session.is_none() {
-            return self.render_sign_in(cx);
-        }
+        let content = if self.session.is_some() {
+            self.render_workspace(window, cx)
+        } else if self.newcomer.is_some() {
+            self.render_onboarding(cx)
+        } else {
+            self.render_sign_in(cx)
+        };
+        v_flex()
+            .size_full()
+            // macOS draws its window buttons over the content.
+            .when(!cfg!(target_os = "macos"), |el| el.child(TitleBar::new()))
+            .child(div().flex_1().min_h_0().w_full().child(content))
+    }
+}
+
+impl Desktop {
+    fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = ui::palette(cx);
         let main = match self.route {
             Route::Home => self.render_home(window, cx),
@@ -862,6 +962,23 @@ impl Render for Desktop {
     }
 }
 
+/// Where a sign-in led.
+enum Entered {
+    Workspace(Session),
+    /// The account is in no workspace yet.
+    NoWorkspace(Client),
+    /// There was no sign-in to use.
+    Nowhere,
+}
+
+fn enter(client: Client) -> Result<Entered, ApiError> {
+    match client.workspace(None) {
+        Ok(ws) => Ok(Entered::Workspace(Session { client, ws })),
+        Err(ApiError::NoWorkspace) => Ok(Entered::NoWorkspace(client)),
+        Err(err) => Err(err),
+    }
+}
+
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -881,6 +998,9 @@ fn main() {
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(14.), px(13.))),
                 }),
+                // Without them GNOME would show no window buttons.
+                window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
+                app_id: Some("nanace-desktop".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

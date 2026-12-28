@@ -20,7 +20,7 @@ use crate::ui::{hint, icon, one_line, palette, relative_time, selectable, team_i
 const AUDIT_PAGE: usize = 100;
 
 /// An id for the server from a name: `Core Team` -> `core-team`.
-fn slugify(name: &str) -> String {
+pub fn slugify(name: &str) -> String {
     let mut slug = String::new();
     for c in name.to_lowercase().chars() {
         if c.is_ascii_alphanumeric() {

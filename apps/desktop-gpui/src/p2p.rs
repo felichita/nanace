@@ -25,6 +25,9 @@ use crate::connect::{OWN_DIR, bundled, config_dir};
 use crate::runtime;
 use crate::signin::random_secret;
 
+/// Keeps Windows from opening a console for the daemon.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Name of the daemon's token; turning P2P on revokes every earlier one.
 const TOKEN_NAME: &str = "nanace p2p (GPUI prototype)";
 const TOKEN_DAYS: u32 = 30;
@@ -39,6 +42,9 @@ struct Saved {
     server_url: String,
     /// When the daemon's token was last issued or rotated (Unix seconds).
     token_at: u64,
+    /// Names the daemon's pipe on Windows.
+    #[serde(default)]
+    pipe_id: String,
 }
 
 struct Running {
@@ -120,6 +126,15 @@ impl P2p {
             .map_err(failed)
     }
 
+    /// Where the daemon listens.
+    fn socket(&self, saved: &Saved) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"\\.\pipe\nanace-p2p-{}", saved.pipe_id))
+        } else {
+            self.file("p2p.sock")
+        }
+    }
+
     fn enabled_for(&self, server: &str) -> Option<Saved> {
         Some(self.saved()).filter(|s| s.enabled && s.server_url == server)
     }
@@ -127,11 +142,14 @@ impl P2p {
     /// Environment that points Claude's MCP server at this daemon, while P2P
     /// is on: paths only, never a secret.
     pub fn mcp_env(&self, server: &str) -> Option<Env> {
-        self.enabled_for(server)?;
+        let saved = self.enabled_for(server)?;
         let path = |name| self.file(name).display().to_string();
         Some(Env::from([
             ("NANACE_ALLOW_P2P".to_owned(), "true".to_owned()),
-            ("NANACE_P2P_SOCKET".to_owned(), path("p2p.sock")),
+            (
+                "NANACE_P2P_SOCKET".to_owned(),
+                self.socket(&saved).display().to_string(),
+            ),
             ("NANACE_P2P_SECRET_FILE".to_owned(), path("ipc.secret")),
         ]))
     }
@@ -209,6 +227,7 @@ impl P2p {
             enabled: true,
             server_url: session.server().to_owned(),
             token_at: now_secs(),
+            pipe_id: random_secret()?[..16].to_owned(),
         })?;
         drop(setup);
         self.keep_running(session).map(|_| ())
@@ -242,9 +261,12 @@ impl P2p {
         private_dir(&self.dir).map_err(|err| err.to_string())?;
         let secret = random_secret()?;
         let handshake = json!({ "supervisor_secret": secret, "peer_key": peer_key(client.server())? });
-        let socket = self.file("p2p.sock");
+        let socket = self.socket(&self.saved());
         let running = runtime().block_on(async {
-            let mut child = Command::new(binary)
+            let mut command = Command::new(binary);
+            #[cfg(windows)]
+            command.creation_flags(CREATE_NO_WINDOW);
+            let mut child = command
                 .arg("daemon")
                 .env("NANACE_API_URL", client.server())
                 .env("NANACE_TOKEN_FILE", self.file("p2p.token"))
@@ -457,6 +479,7 @@ mod tests {
             enabled: true,
             server_url: "https://kb.example.com".to_owned(),
             token_at: 42,
+            pipe_id: "pipe".to_owned(),
         })
         .unwrap();
         assert!(p2p.mcp_env("https://other.example.com").is_none());
