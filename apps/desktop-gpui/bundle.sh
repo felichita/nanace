@@ -1,12 +1,12 @@
 #!/bin/sh
-# Builds "Nanace GPUI.app" for macOS, which shows an icon only for a bundle.
+# Builds "Nanace.app" for macOS, which shows an icon only for a bundle.
 # The icon is the one of the Tauri app.
 set -eu
 cd "$(dirname "$0")"
 
 cargo build --release
 binary="${CARGO_TARGET_DIR:-target}/release/nanace-desktop-gpui"
-app="target/bundle/Nanace GPUI.app"
+app="target/bundle/Nanace.app"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -17,12 +17,12 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleDisplayName</key><string>Nanace GPUI</string>
+  <key>CFBundleDisplayName</key><string>Nanace</string>
   <key>CFBundleExecutable</key><string>nanace-desktop-gpui</string>
   <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>CFBundleIdentifier</key><string>dev.nanace.desktop-gpui</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>Nanace GPUI</string>
+  <key>CFBundleName</key><string>Nanace</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.0.0</string>
   <key>CFBundleVersion</key><string>0.0.0</string>
