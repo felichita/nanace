@@ -49,7 +49,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s --health-timeout 5s --health-retries 30
       qdrant:
-        image: qdrant/qdrant:v1.20.0
+        image: qdrant/qdrant:v1.21.0
         # Same ports as the local qdrant-test service.
         ports: ["6335:6333", "6336:6334"]
     steps:
