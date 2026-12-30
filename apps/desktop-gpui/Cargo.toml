@@ -5,9 +5,9 @@ edition = "2024"
 authors = ["Fedor Nikolaev"]
 license = "Apache-2.0"
 publish = false
-description = "GPUI prototype of the nanace desktop app"
+description = "The nanace desktop app"
 
-# Its own lockfile and target dir, like apps/desktop/src-tauri.
+# Its own lockfile and target dir.
 [workspace]
 
 [[bin]]
@@ -50,11 +50,12 @@ category = "Productivity"
 copyright = "Copyright 2026 Fedor Nikolaev"
 out-dir = "target/packages"
 icons = [
-  "../desktop/src-tauri/icons/32x32.png",
-  "../desktop/src-tauri/icons/128x128.png",
-  "../desktop/src-tauri/icons/icon.ico",
+  "icons/32x32.png",
+  "icons/128x128.png",
+  "icons/icon.ico",
 ]
-external-binaries = ["../desktop/src-tauri/binaries/nanace-mcp", "../desktop/src-tauri/binaries/nanace-p2p"]
+# Built by build-helpers.sh.
+external-binaries = ["binaries/nanace-mcp", "binaries/nanace-p2p"]
 
 [package.metadata.packager.nsis]
 installer-mode = "currentUser"

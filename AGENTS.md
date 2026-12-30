@@ -50,7 +50,7 @@ make check              # fmt check + clippy -D warnings + unit tests
 make test-integration   # API, RLS, MCP and P2P tests (nanace_test DB + qdrant-test)
 make test-model         # real bge-small model test (downloads ~130 MB once)
 make run                # run the API with .env (copy from .env.example)
-make desktop-check      # desktop app: tsc, vitest, Tauri clippy + tests
+make desktop-check      # desktop app: fmt, clippy, tests
 cargo test -p <crate>   # test one crate
 ```
 
@@ -89,7 +89,7 @@ Select checks from the final task-owned diff.
 - **Embedding or chunking changes:** also run `make test-model` when the
   real model's behavior matters.
 - **Broad cross-crate changes:** `make check` plus the integration tests.
-- **Desktop app (`apps/desktop`):** `make desktop-check`.
+- **Desktop app (`apps/desktop-gpui`):** `make desktop-check`.
 
 Never weaken a gate to get green: do not suppress lints, ignore tests, or relax
 assertions unless changing that policy is itself the task. Integration tests
@@ -204,17 +204,13 @@ only for changed code, new evidence, or an explicit re-review request.
   token.
 - Store only hashes of tokens and login codes; never log or return a secret
   after creation. Session tokens never go in URLs.
-- The desktop app runs `nanace-p2p` as a sidecar it spawns from Rust (no
-  shell permission for the webview). The webview reaches the daemon only
-  through `p2p_call` and the method list in `p2p.rs::WEBVIEW_METHODS`;
-  never add agent-side methods (`ask`, `reply`, `inbox`) to it. The peer key
-  lives in the OS keychain and the daemon's `p2p`-scoped token in a 0600
-  file; neither reaches the webview.
-- The desktop webview never sees tokens: API calls go through the Tauri
-  `api` command, which only reaches `<server>/api/v1/`. Do not add Tauri
-  permissions or commands that expose HTTP, the filesystem, or the shell to
-  the webview, and keep `/api/v1/me/tokens*` and `/api/v1/auth/*` out of the
-  `api` proxy. The one file read is `scan_claude_memory`: fixed to
+- The desktop app runs `nanace-p2p` as a child process and talks to it as
+  the supervisor. Never call the agent-side methods (`ask`, `reply`,
+  `inbox`) from it. The peer key lives in the OS keychain and the daemon's
+  `p2p`-scoped token in a 0600 file.
+- The desktop app keeps its own token in the OS keychain and sends it only
+  to `<server>/api/v1/`; the client follows no redirects. The one read of
+  other programs' files is the Claude memory scan (`memory.rs`): fixed to
   `~/.claude/projects/*/memory/*.md`, no symlinks, size-capped. The one
   config write is "Connect to Claude": `claude mcp add/remove --scope user`
   (the CLI, never editing `~/.claude.json` directly) and a merge of the

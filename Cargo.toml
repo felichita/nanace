@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/nanace-core", "crates/nanace-embed", "crates/nanace-mcp", "crates/nanace-p2p", "crates/nanace-server"]
-# Built with its own lockfile and target dir by the Tauri CLI (apps/desktop).
-exclude = ["apps/desktop/src-tauri"]
+# The desktop app has its own lockfile and target dir.
+exclude = ["apps/desktop-gpui"]
 
 [workspace.package]
 version = "0.4.0"

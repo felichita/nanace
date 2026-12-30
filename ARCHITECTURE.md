@@ -9,33 +9,29 @@ agreed design that is not implemented yet.
 
 ## Three Layers
 
-### 1. Desktop app (Tauri + React) [built]
+### 1. Desktop app (Rust + GPUI) [built]
 
-`apps/desktop`: a desktop app with a page tree, a block editor and a graph view.
+`apps/desktop-gpui`: a desktop app with a page tree, a block editor and a graph view.
 
-- **Shell:** Tauri 2 (Rust). The webview never holds credentials: it calls
-  one `api` command, which attaches a personal access token kept in the OS
-  keychain and only reaches `<server>/api/v1/...`. External links open in the
-  system browser; the webview cannot navigate away from the app.
-- **UI:** React, TypeScript, Vite, Tailwind, TanStack Query.
+- **One native program:** Rust and GPUI, no webview. A personal access token
+  is kept in the OS keychain and sent only to `<server>/api/v1/...`.
+- **UI:**
   - Sidebar with workspaces (orgs), teamspaces and pages.
-  - BlockNote block editor with markdown round-trip. Readers get a read-only
-    view.
-  - Page mentions: type `@` to link a page. Mentions are stored as
-    `[[Title]]`.
+  - Block editor with markdown round-trip. Readers get a read-only view.
+  - Page links are stored as `[[Title]]`.
   - ⌘K search: title matches plus semantic results.
   - Backlinks, links and related pages under each page.
-  - Force-directed graph view (react-force-graph).
+  - Force-directed graph view.
 - **Editing:**
   - Autosave sends `base_updated_at`. When the page changed in the meantime,
     the server answers `409`, and the app offers a reload instead of
     overwriting.
-  - BlockNote reformats markdown, so a page is saved only when the editor's
+  - The editor reformats markdown, so a page is saved only when the editor's
     output differs from what it produced on load. Front matter stays outside
     the editor: it is shown read-only and saved unchanged.
 - **Claude memory import:**
   - **Reading:** the button reads Claude Code memory files
-    (`~/.claude/projects/*/memory/*.md`) through one read-only Tauri command.
+    (`~/.claude/projects/*/memory/*.md`) and nothing else.
   - **Conversion:** each memory becomes a page. Its title comes from the
     project's `MEMORY.md`, `[[name]]` links are rewritten to `[[Title]]`,
     and the page gets the tags `claude-memory`, the project and the memory
@@ -43,7 +39,7 @@ agreed design that is not implemented yet.
   - **Re-import:** a `Source:` footer identifies the file, so importing again
     skips it, or updates it only when the user asks.
 - **Connect to Claude:**
-  - **Bundling:** `nanace-mcp` ships as a Tauri sidecar.
+  - **Bundling:** `nanace-mcp` ships next to the app.
   - **Registration:** the button registers it with Claude Code
     (`claude mcp add --scope user`) and/or Claude Desktop (merges the
     `nanace` entry into `claude_desktop_config.json`).
@@ -65,7 +61,7 @@ agreed design that is not implemented yet.
   access token. Signing out revokes that token.
 
 - **Agents (P2P):**
-  - **Sidecar:** `nanace-p2p` ships next to `nanace-mcp`. With P2P on, the
+  - **Daemon:** `nanace-p2p` ships next to `nanace-mcp`. With P2P on, the
     app starts it, hands it the peer key (from the OS keychain) and a
     one-time supervisor secret on standard input, and keeps that pipe open:
     the daemon stops when the app does.
@@ -85,8 +81,8 @@ agreed design that is not implemented yet.
     exchanges, without their text.
   - **Claude:** when P2P is on, "Connect to Claude" also gives Claude the
     `p2p_*` tools (`NANACE_ALLOW_P2P`, the socket and the secret file path).
-  - The webview reaches the daemon through one command with a fixed list of
-    methods. Sending and answering as an agent are not on it.
+  - The app is the daemon's supervisor. It does not send or answer as an
+    agent.
 
 Live collaboration (WebSocket, CRDT) is **[planned]**.
 
@@ -898,7 +894,7 @@ Claude Desktop / Claude Code                   |  desktop app
 | `crates/nanace-p2p` | `nanace-p2p` binary: network node and per-user daemon; its local IPC client for the other programs |
 | `integrations/claude-code` | Installer, the `/nanace` skill, and P2P conventions with a verdict agent example |
 | `docs/adr` | Decision records |
-| `apps/desktop` | Tauri desktop app (React UI in `src`, Rust shell in `src-tauri`) |
+| `apps/desktop-gpui` | Desktop app (GPUI), with its own lockfile and target directory |
 | `deploy/postgres` | Local database bootstrap (non-superuser app role) |
 | `docker-compose.yml` | PostgreSQL 18 and Qdrant for development |
 

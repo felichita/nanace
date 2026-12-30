@@ -2,9 +2,5 @@
 .env
 .fastembed_cache/
 .DS_Store
-/apps/desktop/node_modules/
-/apps/desktop/dist/
-/apps/desktop/src-tauri/target/
-/apps/desktop/src-tauri/gen/
-/apps/desktop/src-tauri/binaries/
+/apps/desktop-gpui/binaries/
 /apps/desktop-gpui/target/

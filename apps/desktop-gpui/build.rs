@@ -1,8 +1,8 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../desktop/src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.ico");
     #[cfg(windows)]
     winresource::WindowsResource::new()
-        .set_icon("../desktop/src-tauri/icons/icon.ico")
+        .set_icon("icons/icon.ico")
         .compile()
         .expect("the program icon");
 }

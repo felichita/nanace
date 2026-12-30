@@ -90,58 +90,35 @@ jobs:
           if command -v sha256sum >/dev/null; then sha256sum "$archive" > "$archive.sha256"; else shasum -a 256 "$archive" > "$archive.sha256"; fi
           gh release upload "$TAG" "$archive" "$archive.sha256" --clobber
 
+  # Tags from before the GPUI app cannot be rebuilt with it.
   desktop:
-    name: Desktop ${{ matrix.name }}
+    name: Desktop
     needs: create-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: macOS arm64, os: macos-latest, target: aarch64-apple-darwin, args: "--target aarch64-apple-darwin" }
-          - { name: macOS x64, os: macos-latest, target: x86_64-apple-darwin, args: "--target x86_64-apple-darwin" }
-          - { name: Linux x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, args: "" }
-          - { name: Linux arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, args: "" }
-          - { name: Windows x64, os: windows-latest, target: x86_64-pc-windows-msvc, args: "" }
-    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-gpui.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+
+  desktop-upload:
+    name: Upload desktop installers
+    needs: desktop
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
-          ref: ${{ env.TAG }}
-      - name: Install Tauri system libraries
-        if: runner.os == 'Linux'
+          pattern: Nanace *
+          path: installers
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: desktop-${{ matrix.target }}
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> target
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci
-        working-directory: apps/desktop
-      # beforeBuildCommand builds the nanace-mcp and nanace-p2p sidecars for the target.
-      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          projectPath: apps/desktop
-          tauriScript: npm run tauri
-          releaseId: ${{ needs.create-release.outputs.id }}
-          args: ${{ matrix.args }}
+          ls -l installers
+          gh release upload "$TAG" installers/* --clobber
 
   publish:
     name: Publish release
-    needs: [create-release, server, desktop]
+    needs: [create-release, server, desktop-upload]
     runs-on: ubuntu-24.04
     steps:
       - env:

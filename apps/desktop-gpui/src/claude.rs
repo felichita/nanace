@@ -107,7 +107,7 @@ impl Paths {
     }
 }
 
-/// The MCP server shipped next to the app executable (Tauri sidecar).
+/// The MCP server shipped next to the app executable.
 pub fn mcp_binary() -> Option<PathBuf> {
     let name = if cfg!(windows) { "nanace-mcp.exe" } else { "nanace-mcp" };
     let path = std::env::current_exe().ok()?.with_file_name(name);

@@ -1,16 +1,25 @@
 #!/bin/sh
 # Builds "Nanace.app" for macOS, which shows an icon only for a bundle.
-# The icon and the helper programs are those of the Tauri app: `npm run mcp`
-# in apps/desktop builds the helpers, NANACE_HELPERS takes them from elsewhere.
+# build-helpers.sh builds the helper programs first; NANACE_HELPERS takes them
+# from elsewhere.
+#
+#   ./bundle.sh [target triple]
 set -eu
 cd "$(dirname "$0")"
 
-cargo build --release
-binary="${CARGO_TARGET_DIR:-target}/release/nanace-desktop"
+host="$(rustc -vV | sed -n 's/^host: //p')"
+triple="${1:-$host}"
+out="${CARGO_TARGET_DIR:-target}"
+if [ "$triple" = "$host" ]; then
+    cargo build --release --locked
+    binary="$out/release/nanace-desktop"
+else
+    cargo build --release --locked --target "$triple"
+    binary="$out/$triple/release/nanace-desktop"
+fi
 app="target/bundle/Nanace.app"
-helpers="${NANACE_HELPERS:-../desktop/src-tauri/binaries}"
+helpers="${NANACE_HELPERS:-binaries}"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-triple="$(rustc -vV | sed -n 's/^host: //p')"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -19,7 +28,7 @@ for name in nanace-mcp nanace-p2p; do
     cp "$helpers/$name-$triple" "$app/Contents/MacOS/$name"
     codesign --force --sign - "$app/Contents/MacOS/$name"
 done
-cp ../desktop/src-tauri/icons/icon.icns "$app/Contents/Resources/"
+cp icons/icon.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

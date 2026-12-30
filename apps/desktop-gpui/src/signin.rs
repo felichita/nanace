@@ -11,8 +11,8 @@ use tokio::net::TcpListener;
 use crate::api::{Client, server_url};
 use crate::runtime;
 
-/// Receives the login code; shared with the Tauri app.
-#[path = "../../desktop/src-tauri/src/loopback.rs"]
+/// Receives the login code.
+#[path = "loopback.rs"]
 mod loopback;
 
 const TIMEOUT: Duration = Duration::from_secs(300);

@@ -264,16 +264,16 @@ Conventions for summary pages and an example verdict agent are in
 
 ## Desktop app
 
-Requires Node 20+ and the Rust toolchain. With the API running:
+Requires the Rust toolchain. With the API running:
 
 ```bash
-make desktop-dev        # npm install + tauri dev
-make desktop-build      # release bundle in apps/desktop/src-tauri/target/release/bundle
+make desktop-dev        # cargo run in apps/desktop-gpui
+make desktop-build      # macOS: apps/desktop-gpui/target/bundle/Nanace.app
 ```
 
 Sign in with Google (opens your browser) or, against a dev server, with any
 email. **Import Claude memory**, in the sidebar or ⌘K, turns Claude Code's
-memory files (`~/.claude/projects/*/memory`) into linked pages. The app stores a personal access token named "nanace desktop" in the
+memory files (`~/.claude/projects/*/memory`) into linked pages. The app stores a personal access token named "Nanace desktop" in the
 macOS Keychain (or the OS keyring).
 
 ## Docker
@@ -371,7 +371,7 @@ cargo run -p nanace-server -- reindex                            # from source, 
 Prebuilt downloads are on the GitHub Releases page:
 
 - **Desktop app:** macOS (Apple silicon and Intel), Windows x64, and Linux
-  x64/arm64 (AppImage, deb, rpm).
+  x64/arm64 (AppImage, deb).
 - **Server and MCP archives:** Linux x64/arm64, macOS arm64, Windows x64.
 
 To publish a release, push a version tag:
@@ -390,7 +390,7 @@ code-signed yet.
 make check              # fmt, clippy -D warnings, unit tests
 make test-integration   # API, RLS and MCP tests (nanace_test DB + qdrant-test)
 make test-model         # real embedding model test
-make desktop-check      # desktop: tsc, vitest, clippy, Rust tests
+make desktop-check      # desktop: fmt, clippy, tests
 ```
 
 ## License

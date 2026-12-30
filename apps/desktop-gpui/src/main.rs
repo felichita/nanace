@@ -1,5 +1,5 @@
-//! GPUI prototype of the nanace desktop app. It exists to compare GPUI with
-//! the Tauri app, whose features it repeats.
+//! The nanace desktop app, built on GPUI. It replaced an app built on Tauri,
+//! whose settings and Claude connections it still reads.
 //!
 //! A sign-in is kept in the OS keychain, as a token of this app, until the
 //! user signs out. `NANACE_PROTOTYPE_SAVED_SESSION=1` instead opens the
@@ -12,10 +12,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
-// Registering with Claude and reading its memory are the Tauri app's own code.
-// Parts of it are not used here.
-#[allow(dead_code)]
-#[path = "../../desktop/src-tauri/src/claude.rs"]
 mod claude;
 mod claude_dialog;
 mod connect;
@@ -26,7 +22,6 @@ mod graph;
 mod home;
 mod import;
 mod members;
-#[path = "../../desktop/src-tauri/src/memory.rs"]
 mod memory;
 mod p2p;
 mod p2p_dialog;
