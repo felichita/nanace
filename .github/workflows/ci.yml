@@ -7,7 +7,6 @@ on:
     branches: [main]
     paths:
       - crates/**
-      - apps/**
       - Dockerfile
       - Cargo.toml
       - Cargo.lock
@@ -17,7 +16,6 @@ on:
   pull_request:
     paths:
       - crates/**
-      - apps/**
       - Dockerfile
       - Cargo.toml
       - Cargo.lock
@@ -49,7 +47,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s --health-timeout 5s --health-retries 30
       qdrant:
-        image: qdrant/qdrant:v1.20.0
+        image: qdrant/qdrant:v1.21.0
         # Same ports as the local qdrant-test service.
         ports: ["6335:6333", "6336:6334"]
     steps:
@@ -72,39 +70,3 @@ jobs:
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:6335/readyz && exit 0; sleep 1; done
           exit 1
       - run: cargo test -p nanace-server -p nanace-mcp -p nanace-p2p --locked -- --ignored
-
-  desktop:
-    name: Desktop (tsc, vitest, Tauri clippy + tests)
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: apps/desktop
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Tauri system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> target
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci
-      # tauri-build requires the sidecar binary to exist.
-      - run: npm run mcp
-      - run: npm run check
-      - working-directory: apps/desktop/src-tauri
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo test --locked

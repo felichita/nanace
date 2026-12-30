@@ -1,6 +1,6 @@
-.PHONY: deps deps-down up up-p2p down logs fmt fmt-check lint test test-integration test-model check run desktop-deps desktop-dev desktop-build desktop-check
+.PHONY: deps deps-down up up-p2p down logs fmt fmt-check lint test test-integration test-model check run desktop-helpers desktop-dev desktop-build desktop-check
 
-DESKTOP := apps/desktop
+DESKTOP := apps/desktop-gpui
 
 deps: ## Start PostgreSQL and Qdrant
 	docker compose up -d --wait
@@ -44,18 +44,17 @@ test-model: ## Real bge-small-en-v1.5 test; downloads the model on first run
 
 check: fmt-check lint test ## Fast local gate
 
-desktop-deps: ## npm packages and the bundled sidecars (MCP server, P2P daemon)
-	cd $(DESKTOP) && npm ci && npm run mcp
+desktop-helpers: ## The programs shipped with the app (MCP server, P2P daemon)
+	cd $(DESKTOP) && ./build-helpers.sh
 
-desktop-dev: desktop-deps ## Run the desktop app against the API
-	cd $(DESKTOP) && npx tauri dev
+desktop-dev: ## Run the desktop app against the API
+	cd $(DESKTOP) && cargo run
 
-desktop-build: desktop-deps ## Build the desktop app bundle
-	cd $(DESKTOP) && npx tauri build
+desktop-build: desktop-helpers ## Build Nanace.app (macOS)
+	cd $(DESKTOP) && ./bundle.sh
 
-desktop-check: desktop-deps ## Desktop gate: types, UI tests, Rust shell
-	cd $(DESKTOP) && npm run check
-	cd $(DESKTOP)/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+desktop-check: ## Desktop gate: fmt, clippy, tests
+	cd $(DESKTOP) && cargo fmt --check && cargo clippy --all-targets --features driver --locked -- -D warnings && cargo test --locked
 
 run: deps ## Run the API with .env
 	set -a && . ./.env && set +a && cargo run -p nanace-server

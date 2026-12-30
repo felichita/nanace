@@ -1,0 +1,155 @@
+# Nanace, the GPUI desktop app: checks and installers on every platform.
+name: Nanace desktop
+
+on:
+  push:
+    paths:
+      - apps/desktop-gpui/**
+      - crates/nanace-core/**
+      - crates/nanace-p2p/**
+      - .github/workflows/desktop-gpui.yml
+  # The Release workflow builds the installers of a tag with it.
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-gpui-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nanace:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS arm64, os: macos-latest, target: aarch64-apple-darwin, dmg: aarch64 }
+          - { name: macOS x64, os: macos-latest, target: x86_64-apple-darwin, dmg: x64 }
+          - { name: Windows x64, os: windows-latest, target: x86_64-pc-windows-msvc, formats: nsis }
+          # The oldest Ubuntu available, for its older glibc.
+          - { name: Linux x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, formats: "deb,appimage" }
+          - { name: Linux arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb,appimage" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop-gpui
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: desktop-${{ matrix.target }}
+          workspaces: |
+            . -> target
+            apps/desktop-gpui -> target
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --features driver --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Build nanace-mcp and nanace-p2p
+        run: ./build-helpers.sh ${{ matrix.target }}
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          ./bundle.sh ${{ matrix.target }}
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          mkdir -p target/packages/dmg
+          cp -R target/bundle/Nanace.app target/packages/dmg/
+          ln -s /Applications target/packages/dmg/Applications
+          hdiutil create -volname Nanace -srcfolder target/packages/dmg -format UDZO "target/packages/Nanace_${version}_${{ matrix.dmg }}.dmg"
+      # cargo-packager 0.11.8 fetches AppRun without execute permission for
+      # everyone, which appimagetool refuses. It keeps a file that is there.
+      - name: Fetch AppRun
+        if: runner.os == 'Linux'
+        run: |
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          file="AppRun-$(uname -m)"
+          curl -fsSL --retry 3 -o "$dir/$file" "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/$file"
+          chmod 755 "$dir/$file"
+      - name: Package
+        if: matrix.formats
+        run: |
+          cargo install cargo-packager --version 0.11.8 --locked
+          cargo build --release --locked
+          cargo packager --release --formats ${{ matrix.formats }}
+      # The program stays open; the picture shows what it draws.
+      - name: Take a screenshot on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process target/release/nanace-desktop.exe -PassThru
+          Start-Sleep 10
+          if ($app.HasExited) { throw "Nanace exited with $($app.ExitCode)" }
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+          $image.Save("$PWD/target/first-screen.png")
+          Stop-Process $app
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: Screenshot ${{ matrix.name }}
+          path: apps/desktop-gpui/target/first-screen.png
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Nanace ${{ matrix.name }}
+          path: |
+            apps/desktop-gpui/target/packages/*.dmg
+            apps/desktop-gpui/target/packages/*.exe
+            apps/desktop-gpui/target/packages/*.deb
+            apps/desktop-gpui/target/packages/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  # Not on the machine that builds the package: the software renderer of
+  # Ubuntu 22.04 leaves the window black.
+  linux-window:
+    name: Linux window
+    needs: nanace
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Nanace Linux x64
+      - name: Install the package and take a screenshot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./*.deb xvfb openbox imagemagick mesa-vulkan-drivers
+          xvfb-run -a -s "-screen 0 1280x820x24" bash -ec '
+            openbox & sleep 1
+            nanace-desktop & app=$!
+            sleep 10
+            import -window root first-screen.png
+            kill $app'
+          # A blank window has a handful of colors.
+          test "$(identify -format %k first-screen.png)" -gt 1000
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Screenshot Linux x64
+          path: first-screen.png
+          retention-days: 14
